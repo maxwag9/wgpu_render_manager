@@ -69,9 +69,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "block_compression"
-version = "0.11.0"
-source = "git+https://github.com/maxwag9/block_compression.git#4a4d962ebc641da7babff9e21b531b4a08464695"
+name = "block_compression_skylines"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3f671f89bc35928d578644d4bd3f39d888de54af360bb29edeb9781546b9082"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -1170,9 +1171,9 @@ dependencies = [
 
 [[package]]
 name = "wgpu_render_manager"
-version = "31.0.0"
+version = "31.0.1"
 dependencies = [
- "block_compression",
+ "block_compression_skylines",
  "bytemuck",
  "revision",
  "serde",
