@@ -191,7 +191,7 @@ const ALPHA_PRESERVING_DOWNSAMPLE_SHADER: &str =
 /// These parameters are typically used for noise-based or procedural
 /// texture generation (colors, scale, octaves, etc.).
 ///
-/// Padding fields are included to satisfy GPU alignment requirements.
+/// Padding fields are included to satisfy GPU alignment requirements. AI slop docs, but good enough.
 #[repr(C)]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[revisioned(revision = 1)]
@@ -372,7 +372,7 @@ impl TextureKey {
         Self {
             shader_id: PathBuf::from_str("notex").unwrap_or_default(),
             params: TextureParams::default(),
-            resolution: 128,
+            resolution: 256,
             mipmap_mode: MipmapMode::Generate,
             compression: TextureCompressionMode::Bc7,
         }
@@ -581,6 +581,7 @@ impl TextureGenerator {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         match key.mipmap_mode {
@@ -818,6 +819,7 @@ impl TextureGenerator {
             format: wgpu::TextureFormat::Bc7RgbaUnorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let compressor = self.bc7_compressor.get_or_insert_with(|| {
