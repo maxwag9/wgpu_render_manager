@@ -3,9 +3,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use wgpu::QueueDescriptor;
 use wgpu::util::DeviceExt;
-use wgpu_render_manager::generator::{
-    MipmapMode, ProceduralTextureShader, TextureCompressionMode, TextureKey, TextureParams,
-};
+use wgpu_render_manager::generator::{MipmapMode, ProceduralTextureShader, TextureCompressionMode, TextureKey, TextureOutputFormat, TextureParams};
 use wgpu_render_manager::pipelines::PipelineOptions;
 use wgpu_render_manager::renderer::{RenderManager, TEXTURE_BINDING_ARRAY_CAPACITY};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -152,27 +150,27 @@ impl State {
         let mut render_manager = RenderManager::new(&device, &queue);
 
         let procedural_shader = ProceduralTextureShader::new(MATERIAL_SHADER_PATH)
-            .output("base_color", wgpu::TextureFormat::Rgba8Unorm)
-            .output("normal", wgpu::TextureFormat::Rgba8Unorm)
-            .output("surface", wgpu::TextureFormat::Rgba8Unorm)
-            .output("anisotropy_coat", wgpu::TextureFormat::Rgba8Unorm);
+            .output("base_color", TextureOutputFormat::Rgba8Unorm)
+            .output("normal", TextureOutputFormat::Rgba8Unorm)
+            .output("surface", TextureOutputFormat::Rgba8Unorm)
+            .output("anisotropy_coat", TextureOutputFormat::Rgba8Unorm);
 
         let auxiliary_shader = ProceduralTextureShader::new(AUXILIARY_SHADER_PATH)
-            .output("auxiliary_color", wgpu::TextureFormat::Rgba8Unorm)
-            .output("auxiliary_mask", wgpu::TextureFormat::Rgba8Unorm);
+            .output("auxiliary_color", TextureOutputFormat::Rgba8Unorm)
+            .output("auxiliary_mask", TextureOutputFormat::Rgba8Unorm);
 
         let single_shader = ProceduralTextureShader::new(SINGLE_SHADER_PATH)
-            .output("single_pattern", wgpu::TextureFormat::Rgba8Unorm);
+            .output("single_pattern", TextureOutputFormat::Rgba8Unorm);
 
         let params = TextureParams::default()
-            .with_seed(71)
-            .with_scale(5.5)
-            .with_roughness(0.32)
-            .with_octaves(5.0)
-            .with_persistence(0.52)
-            .with_lacunarity(2.1)
-            .with_primary_color([0.055, 0.34, 0.29, 1.0])
-            .with_secondary_color([0.78, 0.22, 0.075, 1.0]);
+            .with_seed(284)
+            .with_scale(1045.0)
+            .with_roughness(0.24)
+            .with_octaves(3.0)
+            .with_persistence(0.35)
+            .with_lacunarity(2.8)
+            .with_primary_color([0.38, 0.41, 0.43, 1.0])
+            .with_secondary_color([0.58, 0.61, 0.63, 1.0]);
 
         let auxiliary_params = TextureParams::default()
             .with_seed(19)
@@ -190,21 +188,21 @@ impl State {
         let res: u32 = 8192;
         let texture_keys = [
             TextureKey::new(
-                MATERIAL_SHADER_PATH,
+                procedural_shader,
                 params,
                 res,
                 MipmapMode::Generate,
                 TextureCompressionMode::None,
             ),
             TextureKey::new(
-                AUXILIARY_SHADER_PATH,
+                auxiliary_shader,
                 auxiliary_params,
                 res,
                 MipmapMode::Generate,
                 TextureCompressionMode::None,
             ),
             TextureKey::new(
-                SINGLE_SHADER_PATH,
+                single_shader,
                 single_params,
                 res,
                 MipmapMode::Generate,
@@ -212,7 +210,7 @@ impl State {
             ),
         ];
 
-        let handles = render_manager.ensure_texture_sets(&texture_keys, &[procedural_shader, auxiliary_shader, single_shader])?;
+        let handles = render_manager.ensure_texture_sets(&texture_keys)?;
         let texture_set = handles[0];
         let auxiliary_set = handles[1];
         let single_set = handles[2];

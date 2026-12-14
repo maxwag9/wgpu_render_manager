@@ -1,7 +1,7 @@
 use crate::bind_groups::{LayoutKey, MaterialBindGroups};
 use crate::compute_system::{BufferSet, ComputePipelineOptions, ComputeSystem};
 use crate::fullscreen::{DebugVisualization, DepthDebugParams, FullscreenRenderer};
-use crate::generator::{ProceduralTextureShader, TextureGenerator, TextureKey};
+use crate::generator::{TextureGenerator, TextureKey};
 use crate::pipelines::{BufferBindingKind, PipelineCache, PipelineOptions, RendererBufferBinding};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -768,7 +768,7 @@ impl RenderManager {
     ) {
         self.fullscreen.render(texture, visualization_type, target_view, pass);
     }
-    
+
     pub fn render_fullscreen_debug_texture(
         &mut self,
         texture_key: &TextureKey,
@@ -780,18 +780,20 @@ impl RenderManager {
         // Cloning TextureView is cheap — it's just a handle to the underlying GPU object.
         let texture_view = {
             let set = self.generator.get_or_create_set(
-                    texture_key,
-                    &mut self.compute_system,
-                    &self.defines,
-                ).unwrap_or_else(|error| panic!("{error}"));
+                texture_key,
+                &mut self.compute_system,
+                &self.defines,
+            ).unwrap_or_else(|error| panic!("{error}"));
 
-            set.output(output_name).unwrap_or_else(|| {
+            set.output(output_name)
+                .unwrap_or_else(|| {
                     panic!(
                         "Texture set {:?} has no output named {:?}",
-                        texture_key.shader_id,
+                        texture_key.shader.shader_id,
                         output_name
                     )
-                }).clone()
+                })
+                .clone()
         };
 
         self.fullscreen.render(
@@ -973,13 +975,7 @@ impl RenderManager {
     pub fn ensure_texture_sets(
         &mut self,
         keys: &[TextureKey],
-        shader_definitions: &[ProceduralTextureShader],
     ) -> Result<Vec<TextureSetHandle>, String> {
-        for shader in shader_definitions {
-            self.generator
-                .register_procedural_texture_shader(shader.clone())?;
-        }
-
         let mut unique_missing = HashSet::new();
         let mut missing_keys = Vec::new();
         let mut required = 0usize;
@@ -991,15 +987,9 @@ impl RenderManager {
                 continue;
             }
 
-            let output_count = self
-                .generator
-                .output_count(&key.shader_id)
-                .ok_or_else(|| {
-                    format!(
-                        "No shader definition supplied for {:?}.",
-                        key.shader_id
-                    )
-                })?;
+            self.generator.validate_shader(&key.shader)?;
+
+            let output_count = key.shader.outputs.len();
 
             required = required
                 .checked_add(output_count)
@@ -1014,7 +1004,8 @@ impl RenderManager {
         if required > remaining {
             return Err(format!(
                 "Texture binding array capacity exceeded. Requested {}, remaining {}.",
-                required, remaining
+                required,
+                remaining
             ));
         }
 
@@ -1068,7 +1059,10 @@ impl RenderManager {
                     .get(key)
                     .copied()
                     .ok_or_else(|| {
-                        format!("Texture set {:?} was not allocated.", key.shader_id)
+                        format!(
+                            "Texture set {:?} was not allocated.",
+                            key.shader.shader_id
+                        )
                     })
             })
             .collect()
@@ -1102,9 +1096,7 @@ impl RenderManager {
         output_name: &str,
     ) -> Option<u32> {
         let handle = self.texture_set_array_map.get(key)?;
-        let output_slot = self
-            .generator
-            .output_index(&key.shader_id, output_name)?;
+        let output_slot = key.shader.output_index(output_name)?;
 
         handle.output_index(output_slot)
     }

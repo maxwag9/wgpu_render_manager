@@ -29,8 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use std::path::{PathBuf};
 use block_compression_skylines::{BC7Settings, CompressionVariant, GpuBlockCompressor};
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
@@ -514,14 +513,12 @@ impl TextureCompressionMode {
 ///
 /// Identical keys will always reuse the same cached texture.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
-#[revisioned(revision = 3)]
+#[revisioned(revision = 4)]
 pub struct TextureKey {
-    pub shader_id: PathBuf,
+    pub shader: ProceduralTextureShader,
     pub params: TextureParams,
     pub resolution: u32,
-    #[revision(start = 2)]
     pub mipmap_mode: MipmapMode,
-    #[revision(start = 3)]
     pub compression: TextureCompressionMode,
 }
 impl Default for TextureKey {
@@ -529,40 +526,80 @@ impl Default for TextureKey {
         Self::notex()
     }
 }
+
 impl TextureKey {
-    pub fn new(shader_id: impl Into<PathBuf>, params: TextureParams, resolution: u32, mipmap_mode: MipmapMode, compression: TextureCompressionMode) -> Self {
+    pub fn new(
+        shader: ProceduralTextureShader,
+        params: TextureParams,
+        resolution: u32,
+        mipmap_mode: MipmapMode,
+        compression: TextureCompressionMode,
+    ) -> Self {
         Self {
-            shader_id: shader_id.into(),
+            shader,
             params,
             resolution,
             mipmap_mode,
-            compression
+            compression,
         }
     }
+
     pub fn notex() -> Self {
         Self {
-            shader_id: PathBuf::from_str("notex").unwrap_or_default(),
+            shader: ProceduralTextureShader::from_wgsl("notex", NOTEX_SHADER)
+                .output("color", TextureOutputFormat::Rgba8Unorm),
             params: TextureParams::default(),
             resolution: 256,
             mipmap_mode: MipmapMode::Generate,
             compression: TextureCompressionMode::Bc7,
         }
     }
+
     pub fn with_compression(mut self, compression: TextureCompressionMode) -> Self {
         self.compression = compression;
         self
     }
-
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[revisioned(revision = 1)]
+pub enum TextureOutputFormat {
+    R8Unorm,
+    Rg8Unorm,
+    Rgba8Unorm,
+    Rgba8Snorm,
+    R16Float,
+    Rg16Float,
+    Rgba16Float,
+    R32Float,
+    Rg32Float,
+    Rgba32Float,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl From<TextureOutputFormat> for wgpu::TextureFormat {
+    fn from(format: TextureOutputFormat) -> Self {
+        match format {
+            TextureOutputFormat::R8Unorm => Self::R8Unorm,
+            TextureOutputFormat::Rg8Unorm => Self::Rg8Unorm,
+            TextureOutputFormat::Rgba8Unorm => Self::Rgba8Unorm,
+            TextureOutputFormat::Rgba8Snorm => Self::Rgba8Snorm,
+            TextureOutputFormat::R16Float => Self::R16Float,
+            TextureOutputFormat::Rg16Float => Self::Rg16Float,
+            TextureOutputFormat::Rgba16Float => Self::Rgba16Float,
+            TextureOutputFormat::R32Float => Self::R32Float,
+            TextureOutputFormat::Rg32Float => Self::Rg32Float,
+            TextureOutputFormat::Rgba32Float => Self::Rgba32Float,
+        }
+    }
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[revisioned(revision = 1)]
 pub struct TextureOutputDescriptor {
     pub name: String,
-    pub format: wgpu::TextureFormat,
+    pub format: TextureOutputFormat,
 }
 
 impl TextureOutputDescriptor {
-    pub fn new(name: impl Into<String>, format: wgpu::TextureFormat) -> Self {
+    pub fn new(name: impl Into<String>, format: TextureOutputFormat) -> Self {
         Self {
             name: name.into(),
             format,
@@ -570,7 +607,8 @@ impl TextureOutputDescriptor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[revisioned(revision = 1)]
 pub struct ProceduralTextureShader {
     pub shader_id: PathBuf,
     pub outputs: Vec<TextureOutputDescriptor>,
@@ -603,7 +641,7 @@ impl ProceduralTextureShader {
     pub fn output(
         mut self,
         name: impl Into<String>,
-        format: wgpu::TextureFormat,
+        format: TextureOutputFormat,
     ) -> Self {
         self.outputs.push(TextureOutputDescriptor::new(name, format));
         self
@@ -692,7 +730,6 @@ struct ComputePipeline {
 pub struct TextureGenerator {
     device: Device,
     queue: Queue,
-    shader_definitions: HashMap<PathBuf, ProceduralTextureShader>,
     cache: HashMap<TextureKey, ProceduralTextureSet>,
     bc7_compressor: Option<GpuBlockCompressor>,
 }
@@ -702,18 +739,9 @@ impl TextureGenerator {
     ///
     /// Procedural texture shaders will be loaded from `{shader_dir}/{material_name.to_lowercase()}.wgsl`.
     pub fn new(device: Device, queue: Queue) -> Self {
-        let mut shader_definitions = HashMap::new();
-
-        shader_definitions.insert(
-            PathBuf::from("notex"),
-            ProceduralTextureShader::from_wgsl("notex", NOTEX_SHADER)
-                .output("color", wgpu::TextureFormat::Rgba8Unorm),
-        );
-
         Self {
             device,
             queue,
-            shader_definitions,
             cache: HashMap::new(),
             bc7_compressor: None,
         }
@@ -746,7 +774,7 @@ impl TextureGenerator {
         let Some(variant) = key.compression.variant() else {
             tracing::warn!(
             "[Texture Generator] No BC7 compression variant available for {:?}. Falling back to no compression.",
-            key.shader_id
+            key.shader.shader_id
         );
             return None;
         };
@@ -754,7 +782,7 @@ impl TextureGenerator {
         if !self.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
             tracing::warn!(
             "[Texture Generator] BC7 compression requested for {:?}, but TEXTURE_COMPRESSION_BC is unavailable. Falling back to no compression.",
-            key.shader_id
+            key.shader.shader_id
         );
             return None;
         }
@@ -762,13 +790,13 @@ impl TextureGenerator {
         if mip_count == 0 {
             tracing::warn!(
             "[Texture Generator] BC7 compression requested for {:?}, but the mip count is zero. Falling back to no compression.",
-            key.shader_id
+            key.shader.shader_id
         );
             return None;
         }
 
         let device = &self.device;
-        let max_storage_binding_size = device.limits().max_storage_buffer_binding_size as u64;
+        let max_storage_binding_size = device.limits().max_storage_buffer_binding_size;
         let max_buffer_size = device.limits().max_buffer_size;
 
         let mut mip_sizes = Vec::with_capacity(mip_count as usize);
@@ -780,7 +808,7 @@ impl TextureGenerator {
             if mip_width < 4 || mip_width % 4 != 0 {
                 tracing::warn!(
                 "[Texture Generator] BC7 compression requested for {:?}, but mip {} has incompatible dimensions {}x{}. Falling back to no compression.",
-                key.shader_id,
+                key.shader.shader_id,
                 mip,
                 mip_width,
                 mip_height
@@ -796,7 +824,7 @@ impl TextureGenerator {
             {
                 tracing::warn!(
                 "[Texture Generator] BC7 compression requested for {:?}, but mip {} requires a {} byte buffer, exceeding device limits (storage binding: {}, buffer: {}). Falling back to no compression.",
-                key.shader_id,
+                key.shader.shader_id,
                 mip,
                 buffer_size,
                 max_storage_binding_size,
@@ -809,7 +837,7 @@ impl TextureGenerator {
         }
 
         let compressed_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&format!("BC7 procedural texture {:?}", key.shader_id)),
+            label: Some(&format!("BC7 procedural texture {:?}", key.shader.shader_id)),
             size: wgpu::Extent3d {
                 width: key.resolution,
                 height: key.resolution,
@@ -989,113 +1017,6 @@ impl TextureGenerator {
             .collect()
     }
 
-    pub(crate) fn register_procedural_texture_shader(
-        &mut self,
-        shader: ProceduralTextureShader,
-    ) -> Result<(), String> {
-        if shader.outputs.is_empty() {
-            return Err(
-                "A procedural texture shader must have at least one output.".into(),
-            );
-        }
-
-        if shader.outputs.len()
-            > self.device.limits().max_storage_textures_per_shader_stage as usize
-        {
-            return Err(format!(
-                "Shader requests {} storage texture outputs, but the device supports at most {} per shader stage.",
-                shader.outputs.len(),
-                self.device.limits().max_storage_textures_per_shader_stage
-            ));
-        }
-
-        if shader.workgroup_size[0] == 0
-            || shader.workgroup_size[1] == 0
-            || shader.workgroup_size[2] != 1
-        {
-            return Err(
-                "2D procedural shaders require nonzero X/Y workgroup dimensions and a Z dimension of 1."
-                    .into(),
-            );
-        }
-
-        let mut names = HashSet::new();
-
-        for output in &shader.outputs {
-            if output.name.trim().is_empty() {
-                return Err("Texture output names cannot be empty.".into());
-            }
-
-            if !names.insert(output.name.as_str()) {
-                return Err(format!(
-                    "Duplicate texture output name: {}",
-                    output.name
-                ));
-            }
-            if !crate::compute_system::is_storage_compatible(output.format) {
-                return Err(format!(
-                    "Output '{}' uses {:?}, which is not supported as a storage texture.",
-                    output.name,
-                    output.format
-                ));
-            }
-            let format_features = output.format.guaranteed_format_features(self.device.features());
-
-            if !format_features.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING) {
-                return Err(format!(
-                    "Output '{}' uses {:?}, which cannot be used as a storage texture with the enabled device features.",
-                    output.name,
-                    output.format
-                ));
-            }
-            let sample_type = output.format.sample_type(
-                Some(wgpu::TextureAspect::All),
-                Some(self.device.features()),
-            );
-
-            if !matches!(
-                sample_type,
-                Some(wgpu::TextureSampleType::Float { filterable: true })
-            ) {
-                return Err(format!(
-                    "Output '{}' uses {:?}, which is incompatible with the filterable floating-point texture binding array.",
-                    output.name,
-                    output.format
-                ));
-            }
-        }
-
-        match self.shader_definitions.get(&shader.shader_id) {
-            Some(existing) if existing == &shader => Ok(()),
-            Some(_) => Err(format!(
-                "A different output layout or shader source is already registered for {:?}.",
-                shader.shader_id
-            )),
-            None => {
-                self.shader_definitions
-                    .insert(shader.shader_id.clone(), shader);
-
-                Ok(())
-            }
-        }
-    }
-
-    pub(crate) fn output_count(&self, shader_id: &Path) -> Option<usize> {
-        self.shader_definitions
-            .get(shader_id)
-            .map(|shader| shader.outputs.len())
-    }
-
-    pub fn output_index(
-        &self,
-        shader_id: &Path,
-        output_name: &str,
-    ) -> Option<u32> {
-        self.shader_definitions
-            .get(shader_id)?
-            .output_index(output_name)
-    }
-
     pub(crate) fn get_or_create_set(
         &mut self,
         key: &TextureKey,
@@ -1115,16 +1036,9 @@ impl TextureGenerator {
         compute_system: &mut ComputeSystem,
         defines: &HashMap<String, bool>,
     ) -> Result<(), String> {
-        let shader = self
-            .shader_definitions
-            .get(&key.shader_id)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "No procedural texture shader registered for {:?}.",
-                    key.shader_id
-                )
-            })?;
+        let shader = &key.shader;
+
+        self.validate_shader(shader)?;
 
         if key.resolution == 0 {
             return Err("Texture resolution cannot be zero.".into());
@@ -1134,7 +1048,7 @@ impl TextureGenerator {
             && shader
             .outputs
             .iter()
-            .any(|output| output.format != wgpu::TextureFormat::Rgba8Unorm)
+            .any(|output| output.format != TextureOutputFormat::Rgba8Unorm)
         {
             return Err(
                 "BC7 compression requires every output in the set to use Rgba8Unorm."
@@ -1144,7 +1058,7 @@ impl TextureGenerator {
 
         if !matches!(key.mipmap_mode, MipmapMode::None | MipmapMode::Generate) {
             for output in &shader.outputs {
-                if storage_format_wgsl(output.format).is_none() {
+                if storage_format_wgsl(output.format.into()).is_none() {
                     return Err(format!(
                         "Mipmap mode {:?} does not support output '{}' with format {:?}.",
                         key.mipmap_mode,
@@ -1195,7 +1109,7 @@ impl TextureGenerator {
         if compression_requested && !compression_enabled {
             tracing::warn!(
             "[Texture Generator] BC7 compression cannot be used for {:?} at resolution {} with the available device features. Generating uncompressed outputs with the full mip chain.",
-            key.shader_id,
+            shader.shader_id,
             key.resolution
         );
         }
@@ -1203,18 +1117,20 @@ impl TextureGenerator {
         let mut outputs = Vec::with_capacity(shader.outputs.len());
 
         for descriptor in &shader.outputs {
+            let format: wgpu::TextureFormat = descriptor.format.into();
+
             let texture = self.device.create_texture(
                 &wgpu::TextureDescriptor {
                     label: Some(&format!(
                         "procedural output {} {:?}",
                         descriptor.name,
-                        key.shader_id
+                        shader.shader_id
                     )),
                     size,
                     mip_level_count: mip_count,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: descriptor.format,
+                    format,
                     usage: wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC,
@@ -1223,9 +1139,7 @@ impl TextureGenerator {
                 },
             );
 
-            let view = texture.create_view(
-                &wgpu::TextureViewDescriptor::default(),
-            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
             outputs.push(GeneratedTextureOutput {
                 name: descriptor.name.clone(),
@@ -1266,8 +1180,7 @@ impl TextureGenerator {
                 .map(|output| texture_mip_view(&output.texture, mip))
                 .collect();
 
-            let mip_view_refs: Vec<&TextureView> =
-                mip_views.iter().collect();
+            let mip_view_refs: Vec<&TextureView> = mip_views.iter().collect();
 
             let options = ComputePipelineOptions {
                 dispatch_size: [
@@ -1283,7 +1196,7 @@ impl TextureGenerator {
                     "procedural texture set generation",
                     Vec::new(),
                     mip_view_refs,
-                    &key.shader_id,
+                    &shader.shader_id,
                     source,
                     options,
                     &buffer_sets,
@@ -1295,7 +1208,7 @@ impl TextureGenerator {
                     "procedural texture set generation",
                     Vec::new(),
                     mip_view_refs,
-                    &key.shader_id,
+                    &shader.shader_id,
                     options,
                     &buffer_sets,
                     defines,
@@ -1333,7 +1246,6 @@ impl TextureGenerator {
             MipmapMode::AlphaPreserving => {
                 for output in &outputs {
                     let format = output.texture.format();
-
                     let base_view = texture_mip_view(&output.texture, 0);
 
                     let base_coverage = if format_has_alpha(format) {
@@ -1362,8 +1274,7 @@ impl TextureGenerator {
                             u64::from(dimension) * u64::from(dimension);
 
                         let target_coverage = if format_has_alpha(format) {
-                            ((base_coverage as f64
-                                / base_pixel_count as f64)
+                            ((base_coverage as f64 / base_pixel_count as f64)
                                 * destination_pixel_count as f64)
                                 .round() as u32
                         } else {
@@ -1385,14 +1296,13 @@ impl TextureGenerator {
                             continue;
                         }
 
-                        let mut current_coverage =
-                            self.measure_alpha_coverage(
-                                compute_system,
-                                &destination_view,
-                                dimension,
-                                dimension,
-                                defines,
-                            )?;
+                        let mut current_coverage = self.measure_alpha_coverage(
+                            compute_system,
+                            &destination_view,
+                            dimension,
+                            dimension,
+                            defines,
+                        )?;
 
                         if current_coverage >= target_coverage {
                             continue;
@@ -1650,6 +1560,89 @@ impl TextureGenerator {
         );
 
         self.read_counter(&counter_buffer)
+    }
+
+    pub(crate) fn validate_shader(
+        &self,
+        shader: &ProceduralTextureShader,
+    ) -> Result<(), String> {
+        if shader.outputs.is_empty() {
+            return Err("A procedural texture shader must have at least one output.".into());
+        }
+
+        if shader.outputs.len()
+            > self.device.limits().max_storage_textures_per_shader_stage as usize
+        {
+            return Err(format!(
+                "Shader requests {} storage texture outputs, but the device supports at most {} per shader stage.",
+                shader.outputs.len(),
+                self.device.limits().max_storage_textures_per_shader_stage
+            ));
+        }
+
+        if shader.workgroup_size[0] == 0
+            || shader.workgroup_size[1] == 0
+            || shader.workgroup_size[2] != 1
+        {
+            return Err(
+                "2D procedural shaders require nonzero X/Y workgroup dimensions and a Z dimension of 1."
+                    .into(),
+            );
+        }
+
+        let mut names = HashSet::new();
+
+        for output in &shader.outputs {
+            if output.name.trim().is_empty() {
+                return Err("Texture output names cannot be empty.".into());
+            }
+
+            if !names.insert(output.name.as_str()) {
+                return Err(format!(
+                    "Duplicate texture output name: {}",
+                    output.name
+                ));
+            }
+
+            let format: wgpu::TextureFormat = output.format.into();
+
+            if !crate::compute_system::is_storage_compatible(format) {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which is not supported as a storage texture.",
+                    output.name, format
+                ));
+            }
+
+            let format_features =
+                format.guaranteed_format_features(self.device.features());
+
+            if !format_features
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+            {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which cannot be used as a storage texture with the enabled device features.",
+                    output.name, format
+                ));
+            }
+
+            let sample_type = format.sample_type(
+                Some(wgpu::TextureAspect::All),
+                Some(self.device.features()),
+            );
+
+            if !matches!(
+            sample_type,
+            Some(wgpu::TextureSampleType::Float { filterable: true })
+        ) {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which is incompatible with the filterable floating-point texture binding array.",
+                    output.name, format
+                ));
+            }
+        }
+
+        Ok(())
     }
 }
 fn texture_mip_size_bytes(texture: &wgpu::Texture, mip: u32) -> u64 {

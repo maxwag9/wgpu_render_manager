@@ -123,9 +123,9 @@ fn scratch_mask(uv: vec2<f32>, dimensions: vec2<u32>) -> f32 {
         )) - 0.5
     ) * 1.8;
 
-    let phase = uv.y * min_dimension * 0.035 + warp;
+    let phase = uv.y * min_dimension * 0.06 + warp;
     let line_distance = abs(fract(phase) - 0.5);
-    let line = 1.0 - smoothstep(0.012, 0.052, line_distance);
+    let line = 1.0 - smoothstep(0.02, 0.052, line_distance);
 
     let segment = hash21(vec2<f32>(
         floor(uv.x * 64.0),
@@ -146,14 +146,13 @@ fn brush_color(uv: vec2<f32>, dimensions: vec2<u32>) -> f32 {
 
     let fine = noise(vec2<f32>(
         uv.x * 21.0 + seed_offset * 0.37,
-        uv.y * min_dimension * 0.48
+        uv.y * min_dimension * 0.85
     ));
 
     let micro = noise(vec2<f32>(
         uv.x * 57.0 + seed_offset * 0.19,
-        uv.y * min_dimension * 1.15
+        uv.y * min_dimension * 2.2
     ));
-
     let scratches = scratch_mask(uv, dimensions);
 
     return (coarse - 0.5) * 0.018
@@ -173,12 +172,12 @@ fn brush_height(uv: vec2<f32>, dimensions: vec2<u32>) -> f32 {
 
     let fine = noise(vec2<f32>(
         uv.x * 17.0 + seed_offset * 0.37,
-        uv.y * min_dimension * 0.51
+        uv.y * min_dimension * 0.85
     ));
 
     let micro = noise(vec2<f32>(
         uv.x * 43.0 + seed_offset * 0.19,
-        uv.y * min_dimension * 1.1
+        uv.y * min_dimension * 2.2
     ));
 
     let scratches = scratch_mask(uv, dimensions);
