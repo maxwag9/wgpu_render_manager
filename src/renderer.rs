@@ -1,9 +1,9 @@
 use crate::bind_groups::{LayoutKey, MaterialBindGroups};
 use crate::compute_system::{BufferSet, ComputePipelineOptions, ComputeSystem};
 use crate::fullscreen::{DebugVisualization, DepthDebugParams, FullscreenRenderer};
-use crate::generator::{TextureGenerator, TextureKey};
+use crate::generator::{ProceduralTextureShader, TextureGenerator, TextureKey};
 use crate::pipelines::{BufferBindingKind, PipelineCache, PipelineOptions, RendererBufferBinding};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use wgpu::{BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, Buffer, CommandEncoder, Device, Queue, RenderPass, TextureView};
@@ -37,10 +37,11 @@ impl UniformBindGroupKey {
         Self(hasher.finish())
     }
 }
-pub const TEXTURE_BINDING_ARRAY_CAPACITY: u32 = 4096;
+pub const TEXTURE_BINDING_ARRAY_CAPACITY: u32 = 16384;
 
 struct TextureBindingPool {
     binding_views: Vec<TextureView>,
+    fallback_view: TextureView,
     texture_count: u32,
     generation: u64,
 }
@@ -49,28 +50,52 @@ impl TextureBindingPool {
     fn new(fallback_view: TextureView) -> Self {
         Self {
             binding_views: vec![
-                fallback_view;
+                fallback_view.clone();
                 TEXTURE_BINDING_ARRAY_CAPACITY as usize
             ],
+            fallback_view,
             texture_count: 0,
             generation: 0,
         }
     }
 
-    fn insert(&mut self, view: TextureView) -> u32 {
-        assert!(
-            self.texture_count < TEXTURE_BINDING_ARRAY_CAPACITY,
-            "Texture binding array capacity exceeded: {}",
-            TEXTURE_BINDING_ARRAY_CAPACITY
-        );
+    fn insert_many(
+        &mut self,
+        views: Vec<TextureView>,
+    ) -> Result<u32, String> {
+        let count = u32::try_from(views.len())
+            .map_err(|_| "Too many texture views.".to_string())?;
 
-        let index = self.texture_count;
+        let remaining = TEXTURE_BINDING_ARRAY_CAPACITY
+            .saturating_sub(self.texture_count);
 
-        self.binding_views[index as usize] = view;
-        self.texture_count += 1;
+        if count > remaining {
+            return Err(format!(
+                "Texture binding array capacity exceeded. Requested {}, remaining {}.",
+                count,
+                remaining
+            ));
+        }
+
+        let base_index = self.texture_count;
+
+        for (offset, view) in views.into_iter().enumerate() {
+            self.binding_views[base_index as usize + offset] = view;
+        }
+
+        self.texture_count += count;
+
+        if count > 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
+
+        Ok(base_index)
+    }
+
+    fn reset(&mut self) {
+        self.binding_views.fill(self.fallback_view.clone());
+        self.texture_count = 0;
         self.generation = self.generation.wrapping_add(1);
-
-        index
     }
 }
 /// High-level render manager combining texture generation, pipeline caching,
@@ -111,7 +136,7 @@ pub struct RenderManager {
     buffer_bind_groups: HashMap<BufferBindGroupKey, BindGroup>,
     defines: HashMap<String, bool>,
     texture_pool: TextureBindingPool,
-    texture_array_map: HashMap<TextureKey, u32>,
+    texture_set_array_map: HashMap<TextureKey, TextureSetHandle>,
 }
 
 impl RenderManager {
@@ -125,18 +150,36 @@ impl RenderManager {
     /// by all sub-systems.
     /// Cloning `device` and `queue` is very cheap, as they are just handles in wgpu.
     pub fn new(device: &Device, queue: &Queue) -> Self {
-        let mut generator = TextureGenerator::new(device.clone(), queue.clone());
+        let mut generator = TextureGenerator::new(
+            device.clone(),
+            queue.clone(),
+        );
 
-        let fallback_view = generator
-            .get_or_create(&TextureKey::notex())
-            .clone();
+        let mut compute_system = ComputeSystem::new(device, queue);
+        let defines = HashMap::new();
+
+        let fallback_view = {
+            let set = generator
+                .get_or_create_set(
+                    &TextureKey::notex(),
+                    &mut compute_system,
+                    &defines,
+                )
+                .expect("Failed to generate the built-in notex texture set");
+
+            set.output("color")
+                .expect("The built-in notex set must have a color output")
+                .clone()
+        };
 
         let texture_pool = TextureBindingPool::new(fallback_view);
 
         let pipeline_cache = PipelineCache::new(device.clone());
-        let fullscreen = FullscreenRenderer::new(device.clone(), queue.clone());
+        let fullscreen = FullscreenRenderer::new(
+            device.clone(),
+            queue.clone(),
+        );
         let materials = MaterialBindGroups::new(device.clone());
-        let compute_system = ComputeSystem::new(device, queue);
 
         Self {
             device: device.clone(),
@@ -148,9 +191,9 @@ impl RenderManager {
             compute_system,
             uniform_bind_groups: HashMap::new(),
             buffer_bind_groups: HashMap::new(),
-            defines: HashMap::new(),
+            defines,
             texture_pool,
-            texture_array_map: HashMap::new(),
+            texture_set_array_map: HashMap::new(),
         }
     }
 
@@ -220,7 +263,7 @@ impl RenderManager {
     ///
     /// ## Shader Binding layout
     /// - `@group(0) @binding(0)`: trilinear sampler
-    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 4096>, used with [`ensure_textures()`](Self::ensure_textures)
+    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 16384>, used with [`ensure_textures()`](Self::ensure_textures)
     /// - `@group(0) @binding(2..n)`: textures as texture_2d<f32> or texture_multisampled_2d<f32> (Rgba8Unorm)
     /// - `@group(0) @binding(n+1)`: (optional) shadow_sampler
     /// - `@group(0) @binding(n+2)`: (optional) shadow textures as texture_depth_2d_array
@@ -246,20 +289,24 @@ impl RenderManager {
         shader_path: impl AsRef<Path>,
         options: &PipelineOptions,
         uniforms: &[&Buffer],
-        pass: &mut RenderPass
+        pass: &mut RenderPass,
     ) {
         // Cloning TextureView is cheap — it's just a handle to the underlying GPU object.
-        let mut owned_views: Vec<TextureView> = Vec::with_capacity(texture_keys.len());
-        for key in texture_keys {
-            let v_ref = self.generator.get_or_create(key);
-            owned_views.push(v_ref.clone());
-        }
+        let owned_views = self
+            .collect_texture_set_views(texture_keys)
+            .unwrap_or_else(|error| panic!("{error}"));
 
-        let view_refs: Vec<&TextureView> = owned_views.iter().collect();
+        let view_refs: Vec<&TextureView> =
+            owned_views.iter().collect();
 
-        self.render_with_textures(&view_refs, shader_path, options, uniforms, pass);
+        self.render_with_textures(
+            &view_refs,
+            shader_path,
+            options,
+            uniforms,
+            pass,
+        );
     }
-
     /// Render using pre-existing texture views.
     ///
     /// Use this when textures originate from sources other than the
@@ -275,7 +322,7 @@ impl RenderManager {
     ///
     /// ## Shader Binding layout
     /// - `@group(0) @binding(0)`: trilinear sampler
-    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 4096>, used with [`ensure_textures()`](Self::ensure_textures)
+    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 16384>, used with [`ensure_textures()`](Self::ensure_textures)
     /// - `@group(0) @binding(2..n)`: textures as texture_2d<f32> or texture_multisampled_2d<f32>
     /// - `@group(0) @binding(n+1)`: (optional) shadow_sampler
     /// - `@group(0) @binding(n+2)`: (optional) shadow textures as texture_depth_2d_array
@@ -389,7 +436,7 @@ impl RenderManager {
     ///
     /// ## Shader Binding layout
     /// - `@group(0) @binding(0)`: trilinear sampler
-    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 4096>, used with [`ensure_textures()`](Self::ensure_textures)
+    /// - `@group(0) @binding(1)`: textures as binding_array<texture_2d<f32>, 16384>, used with [`ensure_textures()`](Self::ensure_textures)
     /// - `@group(0) @binding(2..n)`: textures as texture_2d<f32> or texture_multisampled_2d<f32> (Rgba8Unorm)
     /// - `@group(0) @binding(n+1)`: (optional) shadow_sampler
     /// - `@group(0) @binding(n+2)`: (optional) shadow textures as texture_depth_2d_array
@@ -552,14 +599,12 @@ impl RenderManager {
         bindings: &[RendererBufferBinding<'_>],
         pass: &mut RenderPass,
     ) {
-        let mut owned_views: Vec<TextureView> =
-            Vec::with_capacity(texture_keys.len());
+        let owned_views = self
+            .collect_texture_set_views(texture_keys)
+            .unwrap_or_else(|error| panic!("{error}"));
 
-        for key in texture_keys {
-            owned_views.push(self.generator.get_or_create(key).clone());
-        }
-
-        let view_refs: Vec<&TextureView> = owned_views.iter().collect();
+        let view_refs: Vec<&TextureView> =
+            owned_views.iter().collect();
 
         self.render_with_textures_and_buffer_bindings(
             &view_refs,
@@ -723,20 +768,39 @@ impl RenderManager {
     ) {
         self.fullscreen.render(texture, visualization_type, target_view, pass);
     }
-
+    
     pub fn render_fullscreen_debug_texture(
         &mut self,
         texture_key: &TextureKey,
+        output_name: &str,
         visualization_type: DebugVisualization,
         target_view: &TextureView,
         pass: &mut RenderPass,
     ) {
         // Cloning TextureView is cheap — it's just a handle to the underlying GPU object.
-        let texture_view = &self.generator.get_or_create(texture_key).clone();
+        let texture_view = {
+            let set = self.generator.get_or_create_set(
+                    texture_key,
+                    &mut self.compute_system,
+                    &self.defines,
+                ).unwrap_or_else(|error| panic!("{error}"));
 
-        self.fullscreen.render(texture_view, visualization_type, target_view, pass);
+            set.output(output_name).unwrap_or_else(|| {
+                    panic!(
+                        "Texture set {:?} has no output named {:?}",
+                        texture_key.shader_id,
+                        output_name
+                    )
+                }).clone()
+        };
+
+        self.fullscreen.render(
+            &texture_view,
+            visualization_type,
+            target_view,
+            pass,
+        );
     }
-
     /// Execute a compute shader, optionally using an existing command encoder.
     ///
     /// This method creates (or reuses) a cached compute pipeline, sets up bind groups,
@@ -875,19 +939,24 @@ impl RenderManager {
     pub fn reload_render_shaders(&mut self, paths: &[PathBuf]) {
         self.pipeline_cache.reload_shaders(paths, &self.defines);
     }
-
     /// Reload procedural texture shaders and clear the texture cache.
     pub fn reload_texture_shaders(&mut self) {
         self.generator.reload_shaders();
+        self.compute_system.invalidate_cache();
+        self.texture_set_array_map.clear();
+        self.texture_pool.reset();
+        self.materials.clear();
     }
-
     /// Clear all internal caches.
     ///
     /// This includes pipelines, generated textures, and bind groups.
     pub fn clear_all(&mut self) {
         self.pipeline_cache.clear();
         self.generator.clear_cache();
+        self.compute_system.invalidate_cache();
         self.invalidate_bind_groups();
+        self.texture_set_array_map.clear();
+        self.texture_pool.reset();
     }
 
     fn get_or_create_uniform_bind_group(&mut self, uniforms: &[&Buffer]) -> &BindGroup {
@@ -901,53 +970,156 @@ impl RenderManager {
         self.uniform_bind_groups.get(&key).unwrap()
     }
 
-    /// Ensure textures are loaded into the texture array and return their indices.
-    ///
-    /// This method populates the internal 512-layer texture_2d_array with procedurally
-    /// generated textures. Each texture is copied into a layer, and its index is returned.
-    /// Subsequent calls with the same key return the cached index.
-    ///
-    /// ## Texture array details
-    /// - Format: Rgba8Unorm or Bc7RgbaUnorm
-    /// - Resolution: any per texture
-    /// - Max textures: 4096
-    /// - Mipmaps: Yes
-    /// - Bound at: `@group(0) @binding(1)` in shaders with binding_array<texture_2d<f32>, 4096>
-    ///
-    /// ## Returns
-    /// A `Vec<u32>` containing the layer index for each input `TextureKey`.
-    /// These indices can be passed to vertex data for sampling in fragment shaders.
-    ///
-    /// ## Example
-    /// ```no_run
-    /// let keys = vec![
-    ///     TextureKey::new("stone", params1),
-    ///     TextureKey::new("wood", params2),
-    /// ];
-    /// let indices = render_manager.ensure_textures(&keys);
-    /// // indices[0] is the layer for "stone"
-    /// // indices[1] is the layer for "wood"
-    /// ```
-    pub fn ensure_textures(&mut self, keys: &[TextureKey]) -> Vec<u32> {
-        let mut indices = Vec::with_capacity(keys.len());
+    pub fn ensure_texture_sets(
+        &mut self,
+        keys: &[TextureKey],
+        shader_definitions: &[ProceduralTextureShader],
+    ) -> Result<Vec<TextureSetHandle>, String> {
+        for shader in shader_definitions {
+            self.generator
+                .register_procedural_texture_shader(shader.clone())?;
+        }
+
+        let mut unique_missing = HashSet::new();
+        let mut missing_keys = Vec::new();
+        let mut required = 0usize;
 
         for key in keys {
-            if let Some(&index) = self.texture_array_map.get(key) {
-                indices.push(index);
+            if self.texture_set_array_map.contains_key(key)
+                || !unique_missing.insert(key.clone())
+            {
                 continue;
             }
 
-            let view = self.generator.get_or_create(key).clone();
-            let index = self.texture_pool.insert(view);
+            let output_count = self
+                .generator
+                .output_count(&key.shader_id)
+                .ok_or_else(|| {
+                    format!(
+                        "No shader definition supplied for {:?}.",
+                        key.shader_id
+                    )
+                })?;
 
-            self.texture_array_map.insert(key.clone(), index);
+            required = required
+                .checked_add(output_count)
+                .ok_or_else(|| "Texture allocation size overflow.".to_string())?;
 
-            self.materials.clear();
-
-            indices.push(index);
+            missing_keys.push(key.clone());
         }
 
-        indices
+        let remaining = TEXTURE_BINDING_ARRAY_CAPACITY
+            .saturating_sub(self.texture_pool.texture_count) as usize;
+
+        if required > remaining {
+            return Err(format!(
+                "Texture binding array capacity exceeded. Requested {}, remaining {}.",
+                required, remaining
+            ));
+        }
+
+        let mut generated_sets = Vec::with_capacity(missing_keys.len());
+
+        for key in missing_keys {
+            let views = {
+                let set = self.generator.get_or_create_set(
+                    &key,
+                    &mut self.compute_system,
+                    &self.defines,
+                )?;
+
+                set.outputs()
+                    .iter()
+                    .map(|output| output.view().clone())
+                    .collect::<Vec<_>>()
+            };
+
+            generated_sets.push((key, views));
+        }
+
+        let all_views: Vec<TextureView> = generated_sets
+            .iter()
+            .flat_map(|(_, views)| views.iter().cloned())
+            .collect();
+
+        if !all_views.is_empty() {
+            let base_index = self.texture_pool.insert_many(all_views)?;
+            let mut offset = 0u32;
+
+            for (key, views) in &generated_sets {
+                let output_count = u32::try_from(views.len())
+                    .map_err(|_| "Too many texture outputs.".to_string())?;
+
+                let handle = TextureSetHandle {
+                    base_index: base_index + offset,
+                    output_count,
+                };
+
+                self.texture_set_array_map.insert(key.clone(), handle);
+                offset += output_count;
+            }
+
+            self.materials.clear();
+        }
+
+        keys.iter()
+            .map(|key| {
+                self.texture_set_array_map
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("Texture set {:?} was not allocated.", key.shader_id)
+                    })
+            })
+            .collect()
+    }
+    
+    fn collect_texture_set_views(
+        &mut self,
+        keys: &[TextureKey],
+    ) -> Result<Vec<TextureView>, String> {
+        let mut views = Vec::new();
+
+        for key in keys {
+            let set = self.generator.get_or_create_set(
+                key,
+                &mut self.compute_system,
+                &self.defines,
+            )?;
+
+            views.extend(
+                set.outputs()
+                    .iter()
+                    .map(|output| output.view().clone()),
+            );
+        }
+
+        Ok(views)
+    }
+    pub fn texture_set_output_index(
+        &self,
+        key: &TextureKey,
+        output_name: &str,
+    ) -> Option<u32> {
+        let handle = self.texture_set_array_map.get(key)?;
+        let output_slot = self
+            .generator
+            .output_index(&key.shader_id, output_name)?;
+
+        handle.output_index(output_slot)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureSetHandle {
+    pub base_index: u32,
+    pub output_count: u32,
+}
+
+impl TextureSetHandle {
+    pub fn output_index(&self, output_slot: u32) -> Option<u32> {
+        let index = self.base_index.checked_add(output_slot)?;
+
+        (index < TEXTURE_BINDING_ARRAY_CAPACITY).then_some(index)
+    }
+}

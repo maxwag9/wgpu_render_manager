@@ -3,6 +3,7 @@
 use crate::pipelines::hash_defines;
 use crate::shader_preprocessing::compile_wgsl;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use wgpu::*;
 
@@ -22,6 +23,7 @@ impl Default for ComputePipelineOptions {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
     shader_path: String,
+    shader_source_hash: Option<u64>,
     input_specs: Vec<(TextureFormat, u32, bool, TextureViewDimension)>, // (format, sample_count, is_filterable)
     output_specs: Vec<(TextureFormat, TextureViewDimension)>,
     buffer_bindings: Vec<BufferBindingType>,
@@ -124,7 +126,7 @@ impl ComputeSystem {
             non_filtering_sampler,
         }
     }
-
+    
     pub(crate) fn compute(
         &mut self,
         encoder: Option<&mut CommandEncoder>,
@@ -136,12 +138,64 @@ impl ComputeSystem {
         buffer_sets: &[BufferSet],
         defines: &HashMap<String, bool>,
     ) {
+        self.compute_internal(
+            encoder,
+            label,
+            input_views,
+            output_views,
+            shader_path,
+            None,
+            options,
+            buffer_sets,
+            defines,
+        );
+    }
+
+    pub(crate) fn compute_wgsl(
+        &mut self,
+        encoder: Option<&mut CommandEncoder>,
+        label: &str,
+        input_views: Vec<&TextureView>,
+        output_views: Vec<&TextureView>,
+        shader_id: impl AsRef<Path>,
+        shader_source: &str,
+        options: ComputePipelineOptions,
+        buffer_sets: &[BufferSet],
+        defines: &HashMap<String, bool>,
+    ) {
+        self.compute_internal(
+            encoder,
+            label,
+            input_views,
+            output_views,
+            shader_id,
+            Some(shader_source),
+            options,
+            buffer_sets,
+            defines,
+        );
+    }
+
+    fn compute_internal(
+        &mut self,
+        encoder: Option<&mut CommandEncoder>,
+        label: &str,
+        input_views: Vec<&TextureView>,
+        output_views: Vec<&TextureView>,
+        shader_path: impl AsRef<Path>,
+        shader_source: Option<&str>,
+        options: ComputePipelineOptions,
+        buffer_sets: &[BufferSet],
+        defines: &HashMap<String, bool>,
+    ) {
         let encoder_is_none = encoder.is_none();
+
         #[cfg(debug_assertions)]
         {
             if encoder_is_none {
                 let internal_counters = self.device.get_internal_counters();
                 let command_encoder_count = internal_counters.hal.command_encoders.read();
+
                 if command_encoder_count > 0 {
                     eprintln!(
                         "\n
@@ -176,59 +230,84 @@ impl ComputeSystem {
                 (texture.format(), infer_texture_view_dimension(view))
             })
             .collect();
+
         let buffer_bindings: Vec<_> = buffer_sets
             .iter()
-            .map(|b| buffer_binding_type(b))
+            .map(buffer_binding_type)
             .collect();
+
         let shader_path = shader_path.as_ref();
+
+        let shader_source_hash = shader_source.map(|source| {
+            let mut hasher = DefaultHasher::new();
+            source.hash(&mut hasher);
+            hasher.finish()
+        });
+
         let key = PipelineKey {
             shader_path: shader_path.to_str().unwrap_or("").to_string(),
+            shader_source_hash,
             input_specs: input_specs.clone(),
             output_specs: output_specs.clone(),
             buffer_bindings: buffer_bindings.clone(),
             defines_hash: hash_defines(defines),
         };
 
-        // Get or create cached pipeline
         if !self.pipeline_cache.contains_key(&key) {
             let cached = self.create_pipeline(
                 shader_path,
+                shader_source,
                 &input_specs,
                 &output_specs,
                 &buffer_bindings,
-                defines
+                defines,
             );
 
             self.pipeline_cache.insert(key.clone(), cached);
         }
+
         let cached = self.pipeline_cache.get(&key).unwrap();
 
-        // Determine if we can use filtering sampler
         let use_filtering = input_specs
             .iter()
             .all(|(format, sample_count, is_filterable, _)| {
                 format.has_depth_aspect() || *sample_count > 1 || *is_filterable
             });
 
-        // Create bind groups
-        let input_bg = self.create_input_bind_group(&cached.bind_group_layouts[0], &input_views, use_filtering);
-        let output_bg = self.create_output_bind_group(&cached.bind_group_layouts[1], &output_views);
-        let uniform_bg = self.create_buffer_bind_group(&cached.bind_group_layouts[2], buffer_sets, Some("Compute Buffers Bind Group"));
+        let input_bg = self.create_input_bind_group(
+            &cached.bind_group_layouts[0],
+            &input_views,
+            use_filtering,
+        );
 
-        // Resolve encoder (external or create new)
+        let output_bg = self.create_output_bind_group(
+            &cached.bind_group_layouts[1],
+            &output_views,
+        );
+
+        let buffer_bg = self.create_buffer_bind_group(
+            &cached.bind_group_layouts[2],
+            buffer_sets,
+            Some("Compute Buffers Bind Group"),
+        );
+
         let mut owned_encoder = None;
+
         let enc = match encoder {
-            Some(e) => e,
+            Some(encoder) => encoder,
             None => {
                 owned_encoder = Some(
-                    self.device
-                        .create_command_encoder(&CommandEncoderDescriptor { label: Some(label) }),
+                    self.device.create_command_encoder(
+                        &CommandEncoderDescriptor {
+                            label: Some(label),
+                        },
+                    ),
                 );
+
                 owned_encoder.as_mut().unwrap()
             }
         };
 
-        // Record the compute pass
         {
             let mut pass = enc.begin_compute_pass(&ComputePassDescriptor {
                 label: Some(label),
@@ -238,7 +317,8 @@ impl ComputeSystem {
             pass.set_pipeline(&cached.pipeline);
             pass.set_bind_group(0, &input_bg, &[]);
             pass.set_bind_group(1, &output_bg, &[]);
-            pass.set_bind_group(2, &uniform_bg, &[]);
+            pass.set_bind_group(2, &buffer_bg, &[]);
+
             pass.dispatch_workgroups(
                 options.dispatch_size[0],
                 options.dispatch_size[1],
@@ -246,13 +326,12 @@ impl ComputeSystem {
             );
         }
 
-        // If we created our own encoder, finish and submit it
         if encoder_is_none {
-            let finished = owned_encoder.unwrap().finish();
-            self.queue.submit(std::iter::once(finished));
+            self.queue.submit(std::iter::once(
+                owned_encoder.unwrap().finish(),
+            ));
         }
     }
-
     // let mut compute = ComputeSystem::new(&device, &queue); // Caches device and queue so you don't have to pass it in again
     // compute.compute(
     //     "Resolve Depth",             // Label
@@ -274,12 +353,21 @@ impl ComputeSystem {
     fn create_pipeline(
         &self,
         shader_path: impl AsRef<Path>,
+        shader_source: Option<&str>,
         input_specs: &[(TextureFormat, u32, bool, TextureViewDimension)], // (format, sample_count, is_filterable)
         output_specs: &[(TextureFormat, TextureViewDimension)],
         buffer_bindings: &[BufferBindingType],
         defines: &HashMap<String, bool>,
     ) -> CachedPipeline {
-        let shader = compile_wgsl(&self.device, shader_path.as_ref(), defines);
+        let shader = match shader_source {
+            Some(source) => self.device.create_shader_module(
+                ShaderModuleDescriptor {
+                    label: Some(shader_path.as_ref().to_str().unwrap_or("embedded compute shader")),
+                    source: ShaderSource::Wgsl(source.to_owned().into()),
+                },
+            ),
+            None => compile_wgsl(&self.device, shader_path.as_ref(), defines),
+        };
 
         // Identify textures that can actually use a sampler (non-integer, non-multisampled)
         let samplable_textures: Vec<_> = input_specs
@@ -611,7 +699,7 @@ fn is_integer_format(format: TextureFormat) -> bool {
 }
 
 /// Check if format can be used as a storage texture (output)
-fn is_storage_compatible(format: TextureFormat) -> bool {
+pub fn is_storage_compatible(format: TextureFormat) -> bool {
     use wgpu::TextureFormat::*;
     matches!(
             format,

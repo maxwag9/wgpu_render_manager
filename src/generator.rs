@@ -27,15 +27,16 @@
 //! The shader must infer pixel coordinates from
 //! `global_invocation_id.xy` and must not write out of bounds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use block_compression_skylines::{BC7Settings, CompressionVariant, GpuBlockCompressor};
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 use wgpu::{Device, Queue, TextureView};
+use crate::compute_system::{BufferSet, ComputePipelineOptions, ComputeSystem};
 
 pub const NOTEX_SHADER: &str = r#"
 // notex.wgsl - "No Texture" placeholder texture
@@ -45,36 +46,40 @@ struct Params {
     seed: u32,
     scale: f32,
     roughness: f32,
-    moisture: f32,
-    shadow_strength: f32,
-    sheen_strength: f32,
+    octaves: f32,
+    persistence: f32,
+    lacunarity: f32,
     _pad0: f32,
     _pad1: f32,
 }
 
-@group(0) @binding(0) var output: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(1) var<uniform> params: Params;
+@group(1) @binding(0)
+var output: texture_storage_2d<rgba8unorm, write>;
 
-// 5x7 bitmap font - returns 1.0 if pixel is lit
-// Rows are encoded as 5-bit values, bit 4 = leftmost pixel
+@group(2) @binding(0)
+var<uniform> params: Params;
+
 fn get_pixel(char_id: i32, x: i32, y: i32) -> f32 {
-    if (x < 0 || x > 4 || y < 0 || y > 6) { return 0.0; }
+    if (x < 0 || x > 4 || y < 0 || y > 6) {
+        return 0.0;
+    }
 
     var rows: array<u32, 7>;
+
     switch char_id {
-        case 0: { // N
+        case 0: {
             rows = array<u32, 7>(17u, 17u, 17u, 19u, 21u, 25u, 17u);
         }
-        case 1: { // O
+        case 1: {
             rows = array<u32, 7>(14u, 17u, 17u, 17u, 17u, 17u, 14u);
         }
-        case 2: { // T
+        case 2: {
             rows = array<u32, 7>(4u, 4u, 4u, 4u, 4u, 4u, 31u);
         }
-        case 3: { // E
+        case 3: {
             rows = array<u32, 7>(31u, 16u, 16u, 30u, 16u, 16u, 31u);
         }
-        case 4: { // X
+        case 4: {
             rows = array<u32, 7>(17u, 10u, 4u, 4u, 4u, 10u, 17u);
         }
         default: {
@@ -85,64 +90,76 @@ fn get_pixel(char_id: i32, x: i32, y: i32) -> f32 {
     return f32((rows[y] >> u32(4 - x)) & 1u);
 }
 
-@compute @workgroup_size(16, 16)
+@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(output);
+
     if (gid.x >= size.x || gid.y >= size.y) {
         return;
     }
 
-    let uv = vec2<f32>(f32(gid.x), f32(gid.y)) / vec2<f32>(f32(size.x), f32(size.y));
+    let uv = vec2<f32>(f32(gid.x), f32(gid.y))
+        / vec2<f32>(f32(size.x), f32(size.y));
 
-    // Checkerboard background
     let checker_size = 8.0;
     let cx = i32(floor(uv.x * checker_size));
     let cy = i32(floor(uv.y * checker_size));
     let checker = ((cx + cy) % 2) == 0;
+
     var bg_color = params.color_primary.rgb;
+
     if (checker) {
         bg_color *= 0.7;
     }
 
-    // Text layout: "NOTEX" - 5 chars, each 5px wide + 2px spacing
-    let text_width = 33.0;  // 5*5 + 4*2
+    let text_width = 33.0;
     let text_height = 7.0;
     let char_width = 5.0;
     let char_spacing = 2.0;
     let char_pitch = char_width + char_spacing;
 
-    // Scale text to fit ~60% of texture width
-    let scale = f32(min(size.x, size.y)) * 0.6 / text_width;
+    let text_scale = f32(min(size.x, size.y)) * 0.6 / text_width;
 
-    // Map UV to text coordinates, centered
     let center = vec2<f32>(0.5, 0.5);
-    let text_uv = (uv - center) * vec2<f32>(f32(size.x), f32(size.y)) / scale;
+    let text_uv = (uv - center)
+        * vec2<f32>(f32(size.x), f32(size.y))
+        / text_scale;
 
-    // Convert to text grid coords with (0,0) at bottom-left of text block
     let tx = text_uv.x + text_width * 0.5;
-    let ty = -text_uv.y + text_height * 0.5;  // Flip Y for correct orientation
+    let ty = -text_uv.y + text_height * 0.5;
 
-    // Determine which character and local position
     let char_idx = i32(floor(tx / char_pitch));
     let local_x = i32(tx - f32(char_idx) * char_pitch);
     let local_y = i32(ty);
 
-    // Sample text (only if within character bounds, not spacing)
     var text = 0.0;
+
     if (local_x < i32(char_width) && char_idx >= 0 && char_idx < 5) {
         text = get_pixel(char_idx, local_x, local_y);
     }
 
-    // Final color
     let color = mix(bg_color, params.color_secondary.rgb, text);
 
     textureStore(output, vec2<i32>(gid.xy), vec4(color, 1.0));
 }
 "#;
 
-const DOWNSAMPLE_PIPELINE_KEY: &str = "__downsample__";
-const COVERAGE_PIPELINE_KEY: &str = "__coverage__";
-const ALPHA_PRESERVING_DOWNSAMPLE_PIPELINE_KEY: &str = "__alpha_preserving_downsample__";
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const ALPHA_TEST_THRESHOLD: f32 = 0.5;
 
 #[repr(C)]
@@ -163,6 +180,126 @@ struct CoverageParams {
     _pad2: f32,
 }
 
+const DOWNSAMPLE_SHADER_TEMPLATE: &str = r#"
+struct DownsampleParams {
+    alpha_scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(0)
+var source_texture: texture_2d<f32>;
+
+@group(1) @binding(0)
+var destination_texture: texture_storage_2d<$FORMAT$, write>;
+
+@group(2) @binding(0)
+var<uniform> params: DownsampleParams;
+
+fn load_source(position: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
+    let max_position = vec2<i32>(size) - vec2<i32>(1);
+    return textureLoad(
+        source_texture,
+        clamp(position, vec2<i32>(0), max_position),
+        0
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let destination_size = textureDimensions(destination_texture);
+
+    if (gid.x >= destination_size.x || gid.y >= destination_size.y) {
+        return;
+    }
+
+    let source_size = textureDimensions(source_texture);
+    let source_position = vec2<i32>(gid.xy * 2u);
+
+    let a = load_source(source_position, source_size);
+    let b = load_source(source_position + vec2<i32>(1, 0), source_size);
+    let c = load_source(source_position + vec2<i32>(0, 1), source_size);
+    let d = load_source(source_position + vec2<i32>(1, 1), source_size);
+
+    let alpha_sum = a.a + b.a + c.a + d.a;
+
+    var rgb: vec3<f32>;
+
+    if (alpha_sum > 0.000001) {
+        rgb = (
+            a.rgb * a.a +
+            b.rgb * b.a +
+            c.rgb * c.a +
+            d.rgb * d.a
+        ) / alpha_sum;
+    } else {
+        rgb = (a.rgb + b.rgb + c.rgb + d.rgb) * 0.25;
+    }
+
+    let alpha = clamp(alpha_sum * 0.25 * params.alpha_scale, 0.0, 1.0);
+
+    textureStore(
+        destination_texture,
+        vec2<i32>(gid.xy),
+        vec4<f32>(rgb, alpha)
+    );
+}
+"#;
+
+const COVERAGE_SHADER: &str = r#"
+struct CoverageParams {
+    threshold: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(0)
+var source_texture: texture_2d<f32>;
+
+@group(2) @binding(0)
+var<storage, read_write> coverage_counter: atomic<u32>;
+
+@group(2) @binding(1)
+var<uniform> params: CoverageParams;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(source_texture);
+
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    let value = textureLoad(source_texture, vec2<i32>(gid.xy), 0);
+
+    if (value.a > params.threshold) {
+        atomicAdd(&coverage_counter, 1u);
+    }
+}
+"#;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const DOWNSAMPLE_PIPELINE_KEY: &str = "__downsample__";
+const COVERAGE_PIPELINE_KEY: &str = "__coverage__";
+const ALPHA_PRESERVING_DOWNSAMPLE_PIPELINE_KEY: &str = "__alpha_preserving_downsample__";
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AlphaPreservingParams {
@@ -173,10 +310,44 @@ struct AlphaPreservingParams {
 }
 
 const DOWNSAMPLE_SHADER: &str = include_str!("shaders/downsample.wgsl");
-const COVERAGE_SHADER: &str = include_str!("shaders/coverage.wgsl");
-
 const ALPHA_PRESERVING_DOWNSAMPLE_SHADER: &str =
     include_str!("shaders/downsample_alpha_preserving.wgsl");
+
+fn storage_format_wgsl(format: wgpu::TextureFormat) -> Option<&'static str> {
+    use wgpu::TextureFormat::*;
+
+    match format {
+        R8Unorm => Some("r8unorm"),
+        Rg8Unorm => Some("rg8unorm"),
+        Rgba8Unorm => Some("rgba8unorm"),
+        Rgba8Snorm => Some("rgba8snorm"),
+        R16Float => Some("r16float"),
+        Rg16Float => Some("rg16float"),
+        Rgba16Float => Some("rgba16float"),
+        R32Float => Some("r32float"),
+        Rg32Float => Some("rg32float"),
+        Rgba32Float => Some("rgba32float"),
+        _ => None,
+    }
+}
+
+fn format_has_alpha(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8Snorm
+            | wgpu::TextureFormat::Rgba16Float
+            | wgpu::TextureFormat::Rgba32Float
+    )
+}
+
+fn texture_mip_view(texture: &wgpu::Texture, mip: u32) -> TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: mip,
+        mip_level_count: Some(1),
+        ..Default::default()
+    })
+}
 
 /// Parameters passed to procedural texture generation shaders.
 ///
@@ -384,10 +555,121 @@ impl TextureKey {
 
 }
 
-struct CachedTexture {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureOutputDescriptor {
+    pub name: String,
+    pub format: wgpu::TextureFormat,
+}
+
+impl TextureOutputDescriptor {
+    pub fn new(name: impl Into<String>, format: wgpu::TextureFormat) -> Self {
+        Self {
+            name: name.into(),
+            format,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProceduralTextureShader {
+    pub shader_id: PathBuf,
+    pub outputs: Vec<TextureOutputDescriptor>,
+    pub workgroup_size: [u32; 3],
+    source: Option<String>,
+}
+
+impl ProceduralTextureShader {
+    pub fn new(shader_id: impl Into<PathBuf>) -> Self {
+        Self {
+            shader_id: shader_id.into(),
+            outputs: Vec::new(),
+            workgroup_size: [8, 8, 1],
+            source: None,
+        }
+    }
+
+    pub fn from_wgsl(
+        shader_id: impl Into<PathBuf>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            shader_id: shader_id.into(),
+            outputs: Vec::new(),
+            workgroup_size: [8, 8, 1],
+            source: Some(source.into()),
+        }
+    }
+
+    pub fn output(
+        mut self,
+        name: impl Into<String>,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        self.outputs.push(TextureOutputDescriptor::new(name, format));
+        self
+    }
+
+    pub fn with_workgroup_size(mut self, size: [u32; 3]) -> Self {
+        self.workgroup_size = size;
+        self
+    }
+
+    pub fn output_index(&self, name: &str) -> Option<u32> {
+        self.outputs
+            .iter()
+            .position(|output| output.name == name)
+            .and_then(|index| u32::try_from(index).ok())
+    }
+
+    pub fn outputs(&self) -> &[TextureOutputDescriptor] {
+        &self.outputs
+    }
+}
+
+pub struct GeneratedTextureOutput {
+    name: String,
     texture: wgpu::Texture,
     view: TextureView,
 }
+
+impl GeneratedTextureOutput {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn view(&self) -> &TextureView {
+        &self.view
+    }
+
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+}
+
+pub struct ProceduralTextureSet {
+    outputs: Vec<GeneratedTextureOutput>,
+}
+
+impl ProceduralTextureSet {
+    pub fn outputs(&self) -> &[GeneratedTextureOutput] {
+        &self.outputs
+    }
+
+    pub fn output(&self, name: &str) -> Option<&TextureView> {
+        self.outputs
+            .iter()
+            .find(|output| output.name == name)
+            .map(|output| &output.view)
+    }
+
+    pub fn output_index(&self, name: &str) -> Option<u32> {
+        self.outputs
+            .iter()
+            .position(|output| output.name == name)
+            .and_then(|index| u32::try_from(index).ok())
+    }
+}
+
 
 struct ComputePipeline {
     pipeline: wgpu::ComputePipeline,
@@ -410,8 +692,8 @@ struct ComputePipeline {
 pub struct TextureGenerator {
     device: Device,
     queue: Queue,
-    pipelines: HashMap<PathBuf, ComputePipeline>,
-    cache: HashMap<TextureKey, CachedTexture>,
+    shader_definitions: HashMap<PathBuf, ProceduralTextureShader>,
+    cache: HashMap<TextureKey, ProceduralTextureSet>,
     bc7_compressor: Option<GpuBlockCompressor>,
 }
 
@@ -420,35 +702,24 @@ impl TextureGenerator {
     ///
     /// Procedural texture shaders will be loaded from `{shader_dir}/{material_name.to_lowercase()}.wgsl`.
     pub fn new(device: Device, queue: Queue) -> Self {
+        let mut shader_definitions = HashMap::new();
+
+        shader_definitions.insert(
+            PathBuf::from("notex"),
+            ProceduralTextureShader::from_wgsl("notex", NOTEX_SHADER)
+                .output("color", wgpu::TextureFormat::Rgba8Unorm),
+        );
+
         Self {
             device,
             queue,
-            pipelines: HashMap::new(),
+            shader_definitions,
             cache: HashMap::new(),
-            bc7_compressor: None
+            bc7_compressor: None,
         }
     }
     pub fn required_device_features() -> wgpu::Features {
         wgpu::Features::TEXTURE_COMPRESSION_BC
-    }
-    /// Get or generate a procedural texture.
-    ///
-    /// If a texture matching the given [`TextureKey`] already exists,
-    /// it is returned from the cache. Otherwise, the texture is generated
-    /// using the associated compute shader.
-    ///
-    /// ## Shader resolution
-    /// The shader is loaded from:
-    /// `{shader_dir}/{shader_id.to_lowercase()}.wgsl`
-    ///
-    /// ## Returns
-    /// A [`TextureView`] referencing the generated texture.
-    pub fn get_or_create(&mut self, key: &TextureKey) -> &TextureView {
-        if !self.cache.contains_key(key) {
-            self.ensure_pipeline(&key.shader_id);
-            self.generate(key);
-        }
-        &self.cache.get(key).expect("texture must exist after generation").view
     }
 
     /// Clear all cached textures.
@@ -458,281 +729,12 @@ impl TextureGenerator {
 
     /// Reload all procedural texture shaders and invalidate caches.
     pub fn reload_shaders(&mut self) {
-        self.pipelines.clear();
         self.cache.clear();
     }
 
     /// Check if a texture is cached.
     pub fn is_cached(&self, key: &TextureKey) -> bool {
         self.cache.contains_key(key)
-    }
-
-    fn ensure_pipeline(&mut self, shader_path: &PathBuf) {
-        if self.pipelines.contains_key(shader_path) {
-            return;
-        }
-
-        let shader_module = if shader_path == "notex" {
-            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(shader_path.display().to_string().as_str()),
-                source: wgpu::ShaderSource::Wgsl(NOTEX_SHADER.into())
-            })
-        } else {
-            let shader_source = std::fs::read_to_string(&shader_path).unwrap_or_else(|e| panic!("Failed to read shader {:?}: {}", shader_path, e));
-            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(shader_path.display().to_string().as_str()),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into())
-            })
-        };
-
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(&format!("{} bind group layout", shader_path.display().to_string())),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&format!("{} pipeline layout", shader_path.display().to_string())),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(&format!("{} compute pipeline", shader_path.display().to_string())),
-            layout: Some(&pipeline_layout),
-            module: &shader_module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        self.pipelines.insert(shader_path.clone(), ComputePipeline {
-            pipeline,
-            bind_group_layout,
-        });
-    }
-    fn generate(&mut self, key: &TextureKey) {
-        let size = wgpu::Extent3d {
-            width: key.resolution,
-            height: key.resolution,
-            depth_or_array_layers: 1,
-        };
-
-        let full_mip_count = match key.mipmap_mode {
-            MipmapMode::None => 1,
-            MipmapMode::Generate | MipmapMode::GenerateDownsample | MipmapMode::AlphaPreserving => {
-                size.max_mips(wgpu::TextureDimension::D2)
-            }
-        };
-        let mut compressed_resolution_valid = false;
-        let mip_count = match key.compression {
-            TextureCompressionMode::None => full_mip_count,
-            TextureCompressionMode::Bc7 | TextureCompressionMode::Bc7Opaque => {
-                if key.resolution >= 4 && key.resolution % 4 == 0 {
-                    let mut compressed_mip_count = 0;
-                    for mip in 0..full_mip_count {
-                        let mip_width = (key.resolution >> mip).max(1);
-                        let mip_height = mip_width;
-                        if mip_width < 4 || mip_height < 4 || mip_width % 4 != 0 || mip_height % 4 != 0 {
-                            break;
-                        }
-                        compressed_mip_count += 1;
-                    }
-                    compressed_resolution_valid = true;
-                    compressed_mip_count
-                } else {
-                    compressed_resolution_valid = false;
-                    if tracing::dispatcher::has_been_set() {
-                        tracing::warn!("[Texture Generator] BC7 compression requires a texture resolution of at least 4 and divisible by 4. Falling back to no compression.");
-                    } else {
-                        //eprintln!("[Texture Generator] BC7 compression requires a texture resolution of at least 4 and divisible by 4. Falling back to no compression.");
-                    }
-                    full_mip_count
-                }
-            }
-        };
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&format!("procedural texture {:?}", key.shader_id)),
-            size,
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
-        match key.mipmap_mode {
-            MipmapMode::None => {
-                self.generate_base_mip(key, &texture, 0, key.resolution, key.resolution);
-            }
-
-            MipmapMode::Generate => {
-                for mip in 0..mip_count {
-                    let mip_w = (key.resolution >> mip).max(1);
-                    let mip_h = (key.resolution >> mip).max(1);
-                    self.generate_base_mip(key, &texture, mip, mip_w, mip_h);
-                }
-            }
-
-            MipmapMode::GenerateDownsample => {
-                self.generate_base_mip(key, &texture, 0, key.resolution, key.resolution);
-                self.ensure_downsample_pipeline();
-
-                for mip in 1..mip_count {
-                    let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        base_mip_level: mip - 1,
-                        mip_level_count: Some(1),
-                        ..Default::default()
-                    });
-                    let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        base_mip_level: mip,
-                        mip_level_count: Some(1),
-                        ..Default::default()
-                    });
-                    let dst_w = (key.resolution >> mip).max(1);
-                    let dst_h = (key.resolution >> mip).max(1);
-
-                    self.downsample_pass(&src_view, &dst_view, dst_w, dst_h, 1.0);
-                }
-            }
-
-            MipmapMode::AlphaPreserving => {
-                self.generate_base_mip(key, &texture, 0, key.resolution, key.resolution);
-                self.ensure_coverage_pipeline();
-                self.ensure_alpha_preserving_downsample_pipeline();
-
-                let base_counter = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("base alpha coverage counter"),
-                    size: 4,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-
-                let mip_counter = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mip alpha coverage counter"),
-                    size: 4,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-
-                let base_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                });
-
-                self.coverage_pass(
-                    &base_view,
-                    key.resolution,
-                    key.resolution,
-                    &base_counter,
-                );
-
-                let base_pixel_count = key.resolution as f32 * key.resolution as f32;
-
-                for mip in 1..mip_count {
-                    let src_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        base_mip_level: mip - 1,
-                        mip_level_count: Some(1),
-                        ..Default::default()
-                    });
-
-                    let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                        base_mip_level: mip,
-                        mip_level_count: Some(1),
-                        ..Default::default()
-                    });
-
-                    let dst_w = (key.resolution >> mip).max(1);
-                    let dst_h = dst_w;
-
-                    self.alpha_preserving_downsample_pass(
-                        &src_view,
-                        &dst_view,
-                        dst_w,
-                        dst_h,
-                        base_pixel_count,
-                        &base_counter,
-                        &mip_counter,
-                        true,
-                    );
-
-                    self.coverage_pass(
-                        &dst_view,
-                        dst_w,
-                        dst_h,
-                        &mip_counter,
-                    );
-
-                    for _ in 0..3 {
-                        self.alpha_preserving_downsample_pass(
-                            &src_view,
-                            &dst_view,
-                            dst_w,
-                            dst_h,
-                            base_pixel_count,
-                            &base_counter,
-                            &mip_counter,
-                            false,
-                        );
-
-                        self.coverage_pass(
-                            &dst_view,
-                            dst_w,
-                            dst_h,
-                            &mip_counter,
-                        );
-                    }
-                }
-            }
-        }
-
-        let (texture, view) = match key.compression {
-            TextureCompressionMode::None => {
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                (texture, view)
-            }
-            TextureCompressionMode::Bc7 | TextureCompressionMode::Bc7Opaque => {
-                if compressed_resolution_valid {
-                    self.compress_bc7(key, &texture, mip_count)
-                        .unwrap_or_else(|| {
-                            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                            (texture, view)
-                        })
-                } else {
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    (texture, view)
-                }
-            }
-        };
-
-        self.cache.insert(key.clone(), CachedTexture {
-            texture,
-            view,
-        });
     }
 
     fn compress_bc7(
@@ -932,283 +934,557 @@ impl TextureGenerator {
 
         Some((compressed_texture, view))
     }
-    fn generate_base_mip(&mut self, key: &TextureKey, texture: &wgpu::Texture, mip: u32, mip_w: u32, mip_h: u32) {
-        let pipeline_entry = self.pipelines.get(&key.shader_id).unwrap();
 
-        let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            base_mip_level: mip,
-            mip_level_count: Some(1),
-            ..Default::default()
-        });
+    pub fn gpu_memory_usage_bytes(&self) -> u64 {
+        self.cache
+            .values()
+            .flat_map(|set| set.outputs.iter())
+            .map(|output| {
+                (0..output.texture.mip_level_count())
+                    .map(|mip| texture_mip_size_bytes(&output.texture, mip))
+                    .sum::<u64>()
+            })
+            .sum()
+    }
 
-        let uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::bytes_of(&key.params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+    pub fn gpu_memory_usage_uncompressed_bytes(&self) -> u64 {
+        self.cache
+            .values()
+            .flat_map(|set| set.outputs.iter())
+            .map(|output| {
+                (0..output.texture.mip_level_count())
+                    .map(|mip| {
+                        let texture = &output.texture;
+                        let width = (texture.width() >> mip).max(1) as u64;
+                        let height = (texture.height() >> mip).max(1) as u64;
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline_entry.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&dst_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+                        match texture.format() {
+                            wgpu::TextureFormat::Bc7RgbaUnorm
+                            | wgpu::TextureFormat::Bc7RgbaUnormSrgb => {
+                                width * height * 4
+                            }
+                            _ => texture_mip_size_bytes(texture, mip),
+                        }
+                    })
+                    .sum::<u64>()
+            })
+            .sum()
+    }
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("procedural texture generation"),
-        });
+    pub fn uncompressed_texture_keys(&self) -> Vec<&TextureKey> {
+        self.cache
+            .iter()
+            .filter_map(|(key, set)| {
+                set.outputs
+                    .iter()
+                    .any(|output| {
+                        !matches!(
+                        output.texture.format(),
+                        wgpu::TextureFormat::Bc7RgbaUnorm
+                            | wgpu::TextureFormat::Bc7RgbaUnormSrgb
+                    )
+                    })
+                    .then_some(key)
+            })
+            .collect()
+    }
 
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("generate texture mip"),
-                timestamp_writes: None,
-            });
-
-            compute_pass.set_pipeline(&pipeline_entry.pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-
-            let workgroup_size = 8u32;
-            compute_pass.dispatch_workgroups(
-                mip_w.div_ceil(workgroup_size),
-                mip_h.div_ceil(workgroup_size),
-                1,
+    pub(crate) fn register_procedural_texture_shader(
+        &mut self,
+        shader: ProceduralTextureShader,
+    ) -> Result<(), String> {
+        if shader.outputs.is_empty() {
+            return Err(
+                "A procedural texture shader must have at least one output.".into(),
             );
         }
 
+        if shader.outputs.len()
+            > self.device.limits().max_storage_textures_per_shader_stage as usize
+        {
+            return Err(format!(
+                "Shader requests {} storage texture outputs, but the device supports at most {} per shader stage.",
+                shader.outputs.len(),
+                self.device.limits().max_storage_textures_per_shader_stage
+            ));
+        }
+
+        if shader.workgroup_size[0] == 0
+            || shader.workgroup_size[1] == 0
+            || shader.workgroup_size[2] != 1
+        {
+            return Err(
+                "2D procedural shaders require nonzero X/Y workgroup dimensions and a Z dimension of 1."
+                    .into(),
+            );
+        }
+
+        let mut names = HashSet::new();
+
+        for output in &shader.outputs {
+            if output.name.trim().is_empty() {
+                return Err("Texture output names cannot be empty.".into());
+            }
+
+            if !names.insert(output.name.as_str()) {
+                return Err(format!(
+                    "Duplicate texture output name: {}",
+                    output.name
+                ));
+            }
+            if !crate::compute_system::is_storage_compatible(output.format) {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which is not supported as a storage texture.",
+                    output.name,
+                    output.format
+                ));
+            }
+            let format_features = output.format.guaranteed_format_features(self.device.features());
+
+            if !format_features.allowed_usages.contains(wgpu::TextureUsages::STORAGE_BINDING) {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which cannot be used as a storage texture with the enabled device features.",
+                    output.name,
+                    output.format
+                ));
+            }
+            let sample_type = output.format.sample_type(
+                Some(wgpu::TextureAspect::All),
+                Some(self.device.features()),
+            );
+
+            if !matches!(
+                sample_type,
+                Some(wgpu::TextureSampleType::Float { filterable: true })
+            ) {
+                return Err(format!(
+                    "Output '{}' uses {:?}, which is incompatible with the filterable floating-point texture binding array.",
+                    output.name,
+                    output.format
+                ));
+            }
+        }
+
+        match self.shader_definitions.get(&shader.shader_id) {
+            Some(existing) if existing == &shader => Ok(()),
+            Some(_) => Err(format!(
+                "A different output layout or shader source is already registered for {:?}.",
+                shader.shader_id
+            )),
+            None => {
+                self.shader_definitions
+                    .insert(shader.shader_id.clone(), shader);
+
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn output_count(&self, shader_id: &Path) -> Option<usize> {
+        self.shader_definitions
+            .get(shader_id)
+            .map(|shader| shader.outputs.len())
+    }
+
+    pub fn output_index(
+        &self,
+        shader_id: &Path,
+        output_name: &str,
+    ) -> Option<u32> {
+        self.shader_definitions
+            .get(shader_id)?
+            .output_index(output_name)
+    }
+
+    pub(crate) fn get_or_create_set(
+        &mut self,
+        key: &TextureKey,
+        compute_system: &mut ComputeSystem,
+        defines: &HashMap<String, bool>,
+    ) -> Result<&ProceduralTextureSet, String> {
+        if !self.cache.contains_key(key) {
+            self.generate_set(key, compute_system, defines)?;
+        }
+
+        Ok(self.cache.get(key).unwrap())
+    }
+
+    fn generate_set(
+        &mut self,
+        key: &TextureKey,
+        compute_system: &mut ComputeSystem,
+        defines: &HashMap<String, bool>,
+    ) -> Result<(), String> {
+        let shader = self
+            .shader_definitions
+            .get(&key.shader_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "No procedural texture shader registered for {:?}.",
+                    key.shader_id
+                )
+            })?;
+
+        if key.resolution == 0 {
+            return Err("Texture resolution cannot be zero.".into());
+        }
+
+        if key.compression != TextureCompressionMode::None
+            && shader
+            .outputs
+            .iter()
+            .any(|output| output.format != wgpu::TextureFormat::Rgba8Unorm)
+        {
+            return Err(
+                "BC7 compression requires every output in the set to use Rgba8Unorm."
+                    .into(),
+            );
+        }
+
+        if !matches!(key.mipmap_mode, MipmapMode::None | MipmapMode::Generate) {
+            for output in &shader.outputs {
+                if storage_format_wgsl(output.format).is_none() {
+                    return Err(format!(
+                        "Mipmap mode {:?} does not support output '{}' with format {:?}.",
+                        key.mipmap_mode,
+                        output.name,
+                        output.format
+                    ));
+                }
+            }
+        }
+
+        let size = wgpu::Extent3d {
+            width: key.resolution,
+            height: key.resolution,
+            depth_or_array_layers: 1,
+        };
+
+        let full_mip_count = match key.mipmap_mode {
+            MipmapMode::None => 1,
+            MipmapMode::Generate
+            | MipmapMode::GenerateDownsample
+            | MipmapMode::AlphaPreserving => {
+                size.max_mips(wgpu::TextureDimension::D2)
+            }
+        };
+
+        let compression_requested = key.compression != TextureCompressionMode::None;
+        let compression_resolution_valid =
+            key.resolution >= 4 && key.resolution % 4 == 0;
+
+        let compression_enabled = compression_requested
+            && compression_resolution_valid
+            && self
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+
+        let mip_count = if compression_enabled {
+            (0..full_mip_count)
+                .take_while(|mip| {
+                    let dimension = (key.resolution >> mip).max(1);
+                    dimension >= 4 && dimension % 4 == 0
+                })
+                .count() as u32
+        } else {
+            full_mip_count
+        };
+
+        if compression_requested && !compression_enabled {
+            tracing::warn!(
+            "[Texture Generator] BC7 compression cannot be used for {:?} at resolution {} with the available device features. Generating uncompressed outputs with the full mip chain.",
+            key.shader_id,
+            key.resolution
+        );
+        }
+
+        let mut outputs = Vec::with_capacity(shader.outputs.len());
+
+        for descriptor in &shader.outputs {
+            let texture = self.device.create_texture(
+                &wgpu::TextureDescriptor {
+                    label: Some(&format!(
+                        "procedural output {} {:?}",
+                        descriptor.name,
+                        key.shader_id
+                    )),
+                    size,
+                    mip_level_count: mip_count,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: descriptor.format,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+            );
+
+            let view = texture.create_view(
+                &wgpu::TextureViewDescriptor::default(),
+            );
+
+            outputs.push(GeneratedTextureOutput {
+                name: descriptor.name.clone(),
+                texture,
+                view,
+            });
+        }
+
+        let uniform_buffer = self.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("procedural texture set parameters"),
+                contents: bytemuck::bytes_of(&key.params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+
+        let buffer_sets = [BufferSet::from_uniform(&uniform_buffer)];
+
+        let procedural_mip_count = match key.mipmap_mode {
+            MipmapMode::Generate => mip_count,
+            MipmapMode::None
+            | MipmapMode::GenerateDownsample
+            | MipmapMode::AlphaPreserving => 1,
+        };
+
+        let mut encoder = self.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("procedural texture set generation"),
+            },
+        );
+
+        for mip in 0..procedural_mip_count {
+            let mip_width = (key.resolution >> mip).max(1);
+            let mip_height = mip_width;
+
+            let mip_views: Vec<TextureView> = outputs
+                .iter()
+                .map(|output| texture_mip_view(&output.texture, mip))
+                .collect();
+
+            let mip_view_refs: Vec<&TextureView> =
+                mip_views.iter().collect();
+
+            let options = ComputePipelineOptions {
+                dispatch_size: [
+                    mip_width.div_ceil(shader.workgroup_size[0]),
+                    mip_height.div_ceil(shader.workgroup_size[1]),
+                    1,
+                ],
+            };
+
+            if let Some(source) = shader.source.as_deref() {
+                compute_system.compute_wgsl(
+                    Some(&mut encoder),
+                    "procedural texture set generation",
+                    Vec::new(),
+                    mip_view_refs,
+                    &key.shader_id,
+                    source,
+                    options,
+                    &buffer_sets,
+                    defines,
+                );
+            } else {
+                compute_system.compute(
+                    Some(&mut encoder),
+                    "procedural texture set generation",
+                    Vec::new(),
+                    mip_view_refs,
+                    &key.shader_id,
+                    options,
+                    &buffer_sets,
+                    defines,
+                );
+            }
+        }
+
         self.queue.submit(std::iter::once(encoder.finish()));
-    }
 
-    fn ensure_downsample_pipeline(&mut self) {
-        if self.pipelines.contains_key(&PathBuf::from_str(DOWNSAMPLE_PIPELINE_KEY).unwrap_or_default()) {
-            return;
+        match key.mipmap_mode {
+            MipmapMode::None | MipmapMode::Generate => {}
+            MipmapMode::GenerateDownsample => {
+                for output in &outputs {
+                    for mip in 1..mip_count {
+                        let source_view =
+                            texture_mip_view(&output.texture, mip - 1);
+                        let destination_view =
+                            texture_mip_view(&output.texture, mip);
+
+                        let dimension = (key.resolution >> mip).max(1);
+
+                        self.downsample_mip(
+                            compute_system,
+                            &source_view,
+                            &destination_view,
+                            dimension,
+                            dimension,
+                            output.texture.format(),
+                            1.0,
+                            defines,
+                        )?;
+                    }
+                }
+            }
+            MipmapMode::AlphaPreserving => {
+                for output in &outputs {
+                    let format = output.texture.format();
+
+                    let base_view = texture_mip_view(&output.texture, 0);
+
+                    let base_coverage = if format_has_alpha(format) {
+                        self.measure_alpha_coverage(
+                            compute_system,
+                            &base_view,
+                            key.resolution,
+                            key.resolution,
+                            defines,
+                        )?
+                    } else {
+                        0
+                    };
+
+                    let base_pixel_count =
+                        u64::from(key.resolution) * u64::from(key.resolution);
+
+                    for mip in 1..mip_count {
+                        let source_view =
+                            texture_mip_view(&output.texture, mip - 1);
+                        let destination_view =
+                            texture_mip_view(&output.texture, mip);
+
+                        let dimension = (key.resolution >> mip).max(1);
+                        let destination_pixel_count =
+                            u64::from(dimension) * u64::from(dimension);
+
+                        let target_coverage = if format_has_alpha(format) {
+                            ((base_coverage as f64
+                                / base_pixel_count as f64)
+                                * destination_pixel_count as f64)
+                                .round() as u32
+                        } else {
+                            0
+                        };
+
+                        self.downsample_mip(
+                            compute_system,
+                            &source_view,
+                            &destination_view,
+                            dimension,
+                            dimension,
+                            format,
+                            1.0,
+                            defines,
+                        )?;
+
+                        if !format_has_alpha(format) || target_coverage == 0 {
+                            continue;
+                        }
+
+                        let mut current_coverage =
+                            self.measure_alpha_coverage(
+                                compute_system,
+                                &destination_view,
+                                dimension,
+                                dimension,
+                                defines,
+                            )?;
+
+                        if current_coverage >= target_coverage {
+                            continue;
+                        }
+
+                        let mut lower_scale = 1.0f32;
+                        let mut upper_scale = 64.0f32;
+
+                        for _ in 0..7 {
+                            let scale = (lower_scale + upper_scale) * 0.5;
+
+                            self.downsample_mip(
+                                compute_system,
+                                &source_view,
+                                &destination_view,
+                                dimension,
+                                dimension,
+                                format,
+                                scale,
+                                defines,
+                            )?;
+
+                            current_coverage = self.measure_alpha_coverage(
+                                compute_system,
+                                &destination_view,
+                                dimension,
+                                dimension,
+                                defines,
+                            )?;
+
+                            if current_coverage < target_coverage {
+                                lower_scale = scale;
+                            } else {
+                                upper_scale = scale;
+                            }
+                        }
+
+                        self.downsample_mip(
+                            compute_system,
+                            &source_view,
+                            &destination_view,
+                            dimension,
+                            dimension,
+                            format,
+                            upper_scale,
+                            defines,
+                        )?;
+                    }
+                }
+            }
         }
 
-        let shader_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("downsample"),
-            source: wgpu::ShaderSource::Wgsl(DOWNSAMPLE_SHADER.into()),
-        });
-
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("downsample bind group layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("downsample pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("downsample compute pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader_module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        self.pipelines.insert(PathBuf::from_str(DOWNSAMPLE_PIPELINE_KEY).unwrap_or_default(), ComputePipeline {
-            pipeline,
-            bind_group_layout,
-        });
-    }
-    fn ensure_alpha_preserving_downsample_pipeline(&mut self) {
-        let key = PathBuf::from_str(ALPHA_PRESERVING_DOWNSAMPLE_PIPELINE_KEY).unwrap_or_default();
-
-        if self.pipelines.contains_key(&key) {
-            return;
+        if compression_enabled {
+            for output in &mut outputs {
+                if let Some((texture, view)) =
+                    self.compress_bc7(key, &output.texture, mip_count)
+                {
+                    output.texture = texture;
+                    output.view = view;
+                }
+            }
         }
 
-        let shader_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("alpha preserving downsample"),
-            source: wgpu::ShaderSource::Wgsl(ALPHA_PRESERVING_DOWNSAMPLE_SHADER.into()),
-        });
+        self.cache.insert(
+            key.clone(),
+            ProceduralTextureSet {
+                outputs,
+            },
+        );
 
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("alpha preserving downsample bind group layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("alpha preserving downsample pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("alpha preserving downsample pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader_module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        self.pipelines.insert(key, ComputePipeline {
-            pipeline,
-            bind_group_layout,
-        });
+        Ok(())
     }
-    fn ensure_coverage_pipeline(&mut self) {
-        if self.pipelines.contains_key(&PathBuf::from_str(COVERAGE_PIPELINE_KEY).unwrap_or_default()) {
-            return;
-        }
+    fn downsample_mip(
+        &self,
+        compute_system: &mut ComputeSystem,
+        source_view: &TextureView,
+        destination_view: &TextureView,
+        destination_width: u32,
+        destination_height: u32,
+        format: wgpu::TextureFormat,
+        alpha_scale: f32,
+        defines: &HashMap<String, bool>,
+    ) -> Result<(), String> {
+        let storage_format = storage_format_wgsl(format).ok_or_else(|| {
+            format!(
+                "No mipmap downsample shader is available for {:?}.",
+                format
+            )
+        })?;
 
-        let shader_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("coverage"),
-            source: wgpu::ShaderSource::Wgsl(COVERAGE_SHADER.into()),
-        });
-
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("coverage bind group layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("coverage pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("coverage compute pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader_module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        self.pipelines.insert(PathBuf::from_str(COVERAGE_PIPELINE_KEY).unwrap_or_default(), ComputePipeline {
-            pipeline,
-            bind_group_layout,
-        });
-    }
-
-    fn downsample_pass(&mut self, src_view: &TextureView, dst_view: &TextureView, dst_w: u32, dst_h: u32, alpha_scale: f32) {
-        let pipeline_entry = self.pipelines.get(&PathBuf::from_str(DOWNSAMPLE_PIPELINE_KEY).unwrap_or_default()).unwrap();
+        let shader_source =
+            DOWNSAMPLE_SHADER_TEMPLATE.replace("$FORMAT$", storage_format);
 
         let params = DownsampleParams {
             alpha_scale,
@@ -1217,144 +1493,123 @@ impl TextureGenerator {
             _pad2: 0.0,
         };
 
-        let uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform_buffer = self.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("texture mipmap downsample parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline_entry.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(dst_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let buffer_sets = [BufferSet::from_uniform(&uniform_buffer)];
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("downsample mip"),
-        });
+        compute_system.compute_wgsl(
+            None,
+            "texture mipmap downsample",
+            vec![source_view],
+            vec![destination_view],
+            format!("__texture_downsample_{storage_format}"),
+            &shader_source,
+            ComputePipelineOptions {
+                dispatch_size: [
+                    destination_width.div_ceil(8),
+                    destination_height.div_ceil(8),
+                    1,
+                ],
+            },
+            &buffer_sets,
+            defines,
+        );
 
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("downsample pass"),
-                timestamp_writes: None,
-            });
-
-            compute_pass.set_pipeline(&pipeline_entry.pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-
-            let workgroup_size = 8u32;
-            compute_pass.dispatch_workgroups(
-                dst_w.div_ceil(workgroup_size),
-                dst_h.div_ceil(workgroup_size),
-                1,
-            );
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
     }
 
-    fn alpha_preserving_downsample_pass(
-        &self,
-        src_view: &TextureView,
-        dst_view: &TextureView,
-        dst_w: u32,
-        dst_h: u32,
-        base_pixel_count: f32,
-        base_counter: &wgpu::Buffer,
-        mip_counter: &wgpu::Buffer,
-        clear_mip_counter: bool,
-    ) {
-        let key = PathBuf::from_str(ALPHA_PRESERVING_DOWNSAMPLE_PIPELINE_KEY).unwrap_or_default();
-        let pipeline_entry = self.pipelines.get(&key).unwrap();
+    fn read_counter(&self, counter: &wgpu::Buffer) -> Result<u32, String> {
+        let readback = self.device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("texture coverage counter readback"),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
 
-        let params = AlphaPreservingParams {
-            base_pixel_count,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
-        };
+        let mut encoder = self.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("texture coverage counter readback"),
+            },
+        );
 
-        let uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("alpha preserving parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
+        encoder.copy_buffer_to_buffer(counter, 0, &readback, 0, 4);
+
+        let submission = self.queue.submit(
+            std::iter::once(encoder.finish()),
+        );
+
+        let slice = readback.slice(..4);
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
         });
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("alpha preserving downsample bind group"),
-            layout: &pipeline_entry.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(dst_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: base_counter.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: mip_counter.as_entire_binding(),
-                },
-            ],
-        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: None,
+            })
+            .map_err(|error| {
+                format!("Failed waiting for texture coverage readback: {error}")
+            })?;
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("alpha preserving downsample"),
-        });
+        receiver
+            .recv()
+            .map_err(|error| {
+                format!("Texture coverage readback callback failed: {error}")
+            })?
+            .map_err(|error| {
+                format!("Failed mapping texture coverage readback: {error}")
+            })?;
 
-        if clear_mip_counter {
-            encoder.clear_buffer(mip_counter, 0, Some(4));
-        }
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("alpha preserving downsample pass"),
-                timestamp_writes: None,
-            });
-
-            pass.set_pipeline(&pipeline_entry.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(
-                dst_w.div_ceil(8),
-                dst_h.div_ceil(8),
-                1,
+        if let Ok(mapped) = slice.get_mapped_range() {
+            let value = u32::from_ne_bytes(
+                mapped[0..4]
+                    .try_into()
+                    .map_err(|_| "Invalid texture coverage readback.".to_string())?,
             );
+            drop(mapped);
+            readback.unmap();
+            return Ok(value);
         }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
+        readback.unmap();
+        Err("Could not map buffer.".to_string())
     }
 
-    fn coverage_pass(
+    fn measure_alpha_coverage(
         &self,
-        src_view: &wgpu::TextureView,
+        compute_system: &mut ComputeSystem,
+        source_view: &TextureView,
         width: u32,
         height: u32,
-        counter_buffer: &wgpu::Buffer,
-    ) {
-        let key = PathBuf::from_str(COVERAGE_PIPELINE_KEY).unwrap_or_default();
-        let pipeline_entry = self.pipelines.get(&key).unwrap();
+        defines: &HashMap<String, bool>,
+    ) -> Result<u32, String> {
+        let counter_buffer = self.device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("texture alpha coverage counter"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
+
+        self.queue.write_buffer(
+            &counter_buffer,
+            0,
+            bytemuck::bytes_of(&0u32),
+        );
 
         let params = CoverageParams {
             threshold: ALPHA_TEST_THRESHOLD,
@@ -1363,105 +1618,51 @@ impl TextureGenerator {
             _pad2: 0.0,
         };
 
-        let uniform_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("coverage parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform_buffer = self.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("texture alpha coverage parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("coverage bind group"),
-            layout: &pipeline_entry.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: counter_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let buffer_sets = [
+            BufferSet::from_storage(&counter_buffer, false),
+            BufferSet::from_uniform(&uniform_buffer),
+        ];
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("coverage measurement"),
-        });
+        compute_system.compute_wgsl(
+            None,
+            "measure texture alpha coverage",
+            vec![source_view],
+            Vec::new(),
+            "__texture_alpha_coverage__",
+            COVERAGE_SHADER,
+            ComputePipelineOptions {
+                dispatch_size: [
+                    width.div_ceil(8),
+                    height.div_ceil(8),
+                    1,
+                ],
+            },
+            &buffer_sets,
+            defines,
+        );
 
-        encoder.clear_buffer(counter_buffer, 0, Some(4));
-
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("coverage measurement pass"),
-                timestamp_writes: None,
-            });
-
-            pass.set_pipeline(&pipeline_entry.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(
-                width.div_ceil(8),
-                height.div_ceil(8),
-                1,
-            );
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-    }
-
-    pub fn gpu_memory_usage_bytes(&self) -> u64 {
-        self.cache.values().map(|cached| {
-            let size = cached.texture.size();
-            let format = cached.texture.format();
-            let mip_count = cached.texture.mip_level_count();
-
-            (0..mip_count).map(|mip| {
-                let width = (size.width >> mip).max(1) as u64;
-                let height = (size.height >> mip).max(1) as u64;
-
-                match format {
-                    wgpu::TextureFormat::Bc7RgbaUnorm
-                    | wgpu::TextureFormat::Bc7RgbaUnormSrgb => {
-                        width.div_ceil(4) * height.div_ceil(4) * 16
-                    }
-                    wgpu::TextureFormat::Rgba8Unorm
-                    | wgpu::TextureFormat::Rgba8UnormSrgb => {
-                        width * height * 4
-                    }
-                    _ => 0,
-                }
-            }).sum::<u64>()
-        }).sum()
-    }
-
-    pub fn gpu_memory_usage_uncompressed_bytes(&self) -> u64 {
-        self.cache.values().map(|cached| {
-            let size = cached.texture.size();
-            let mip_count = size.max_mips(wgpu::TextureDimension::D2);
-
-            (0..mip_count).map(|mip| {
-                let width = (size.width >> mip).max(1) as u64;
-                let height = (size.height >> mip).max(1) as u64;
-
-                width * height * 4
-            }).sum::<u64>()
-        }).sum()
-    }
-    pub fn uncompressed_texture_keys(&self) -> Vec<&TextureKey> {
-        self.cache
-            .iter()
-            .filter_map(|(key, cached)| {
-                match cached.texture.format() {
-                    wgpu::TextureFormat::Rgba8Unorm
-                    | wgpu::TextureFormat::Rgba8UnormSrgb => Some(key),
-                    _ => None,
-                }
-            })
-            .collect()
+        self.read_counter(&counter_buffer)
     }
 }
+fn texture_mip_size_bytes(texture: &wgpu::Texture, mip: u32) -> u64 {
+    let width = (texture.width() >> mip).max(1);
+    let height = (texture.height() >> mip).max(1);
 
+    let format = texture.format();
+    let (block_width, block_height) = format.block_dimensions();
+    let block_size = format
+        .block_copy_size(Some(wgpu::TextureAspect::All))
+        .unwrap_or(0) as u64;
 
+    u64::from(width.div_ceil(block_width))
+        * u64::from(height.div_ceil(block_height))
+        * block_size
+}

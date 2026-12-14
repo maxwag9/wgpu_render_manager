@@ -76,6 +76,7 @@ use wgpu::{Device, ShaderModule, ShaderModuleDescriptor, ShaderSource};
 ///
 /// Panics if the shader file or any included file cannot be read.
 /// Also panics if any point of the preprocessing fails or the define doesn't exist if defined in the shader.
+
 pub fn compile_wgsl(
     device: &Device,
     path: &Path,
@@ -105,11 +106,96 @@ pub fn compile_wgsl(
         .to_str()
         .unwrap_or_else(|| panic!("Shader path {} is not valid UTF-8", path.display()));
 
-    device.create_shader_module(ShaderModuleDescriptor {
+    let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some(label_str),
-        source: ShaderSource::Wgsl(processed.into()),
-    })
+        source: ShaderSource::Wgsl(processed.clone().into()),
+    });
+
+    let (compilation_info, validation_error) = pollster::block_on(async {
+        let compilation_info = shader.get_compilation_info().await;
+        let validation_error = error_scope.pop().await;
+
+        (compilation_info, validation_error)
+    });
+
+    let has_errors = print_wgsl_diagnostics(
+        label_str,
+        &processed,
+        &compilation_info,
+    );
+
+    if has_errors {
+        panic!("WGSL compilation failed: {}", label_str);
+    }
+
+    if let Some(error) = validation_error {
+        panic!(
+            "wgpu validation error while creating shader '{}': {}",
+            label_str,
+            error
+        );
+    }
+
+    shader
 }
+
+fn print_wgsl_diagnostics(
+    path: &str,
+    source: &str,
+    info: &wgpu::CompilationInfo,
+) -> bool {
+    let mut has_errors = false;
+
+    for message in &info.messages {
+        let (level, is_error) = match &message.message_type {
+            wgpu::CompilationMessageType::Error => ("ERROR", true),
+            wgpu::CompilationMessageType::Warning => ("WARNING", false),
+            wgpu::CompilationMessageType::Info => ("INFO", false),
+        };
+
+        has_errors |= is_error;
+
+        if let Some(location) = &message.location {
+            let line_number = location.line_number as usize;
+            let column = location.line_position as usize;
+
+            eprintln!(
+                "{}:{}:{}: {}: {}",
+                path,
+                line_number,
+                column,
+                level,
+                message.message
+            );
+
+            if let Some(source_line) = source.lines().nth(line_number.saturating_sub(1)) {
+                eprintln!("{:>5} | {}", line_number, source_line);
+
+                let marker_length = (location.length as usize)
+                    .max(1)
+                    .min(
+                        source_line
+                            .len()
+                            .saturating_sub(column.saturating_sub(1))
+                            .max(1),
+                    );
+
+                eprintln!(
+                    "      | {}{}",
+                    " ".repeat(column.saturating_sub(1)),
+                    "^".repeat(marker_length)
+                );
+            }
+        } else {
+            eprintln!("{}: {}: {}", path, level, message.message);
+        }
+    }
+
+    has_errors
+}
+
 
 fn preprocess_wgsl(
     path: &Path,
